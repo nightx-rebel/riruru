@@ -4,6 +4,9 @@
  *            reed switch, MAX6675 + K-type, triac/SSR heater, PWM fan, buzzer
  * Libraries: Adafruit GFX Library (canvas + fonts only), TFT_eSPI (display driver)
  *
+ * v8.3  : BOOST (hold Temp button), AUTO reflow profile (hold Fan button), progress status bar,
+ *         ready ripple, heat embers, filled graph, session timer, night dim, new web page with STOP,
+ *         fixes: heater off in service menu, air-temp limit instead of OVER TEMP trip.
  * v8.2  : Wi-Fi monitor page (view only).
  * v8.1  : touch HOLD 1 s for ON/OFF, heater gate stuck-HIGH fix, no heat from service menu.
  * v8.0  : arc dials, live graph, eye glow, boot animation, tap = love eyes.
@@ -31,6 +34,7 @@
  *      Turn FAN encoder (or press Fan button) = select item, turn TEMP encoder = change value,
  *      Temp button (short press) = save and exit.
  * Encoders: Temp button short press = next channel, Fan button short press = previous channel.
+ * While heating: hold Temp button = BOOST +50C for 30 s, hold Fan button = AUTO profile on/off.
  */
 
 #include <Arduino.h>
@@ -175,6 +179,7 @@ static volatile float    g_reqHeater = 0, g_reqFan = 0;
 static volatile uint32_t g_reqMs = 0;
 static volatile float    g_outHeater = 0, g_outFan = 0;
 static volatile uint8_t  g_fault = F_NONE;
+static volatile bool     g_airLimit = false;
 static volatile bool     g_clearFault = false;
 static volatile int      g_setpoint = 200;
 static volatile int      g_offset = 0;
@@ -403,6 +408,9 @@ static void safetyTask(void *) {
     if ((int32_t)(now - g_reqMs) > (int32_t)CTRL_STALE_MS) heater = 0;
     if (g_fault != F_NONE || !s.valid) { heater = 0; fan = 100; }
     else if (s.real > g_setpoint + OVERSHOOT_INHIBIT_C) heater = 0;
+    // hold just below the sensor cut-off instead of tripping OVER TEMP
+    g_airLimit = heater > 0 && s.valid && s.sensor >= SENSOR_CUTOFF_C - 20.0f;
+    if (g_airLimit) heater = 0;
 
     if (s.valid) {
       if (s.raw >= COOL_DONE_C + HOT_FAN_HYST_C) forceFan = true;
@@ -536,7 +544,23 @@ static void loadSettings() {
   g_setpoint = setpointC;
 }
 
-static void syncChannel() { chSet[curCh] = setpointC; chFan[curCh] = fanCmdPct; }
+enum { OV_NONE, OV_BOOST, OV_PROF };
+static uint8_t  ov = OV_NONE, profStage = 0;
+static int      ovBase = 200;
+static uint32_t ovUntil = 0, stageStart = 0, holdStart = 0, heatStartMs = 0;
+static float    heatFrom = 25, coolFrom = 300;
+static volatile bool webStopReq = false;
+static const int      BOOST_ADD_C = 50;
+static const uint32_t BOOST_MS = 30000, STAGE_LIMIT_MS = 150000;
+static const int      PROF_TEMP[2] = {150, 180};                  // preheat, soak; peak = channel temp
+static const uint32_t PROF_HOLD_MS[3] = {60000, 60000, 40000};
+static const char    *PROF_NAME[3] = {"Preheat", "Soak", "Reflow"};
+
+static void endOverride() {
+  if (ov == OV_NONE) return;
+  ov = OV_NONE; setpointC = ovBase; g_setpoint = setpointC;
+}
+static void syncChannel() { chSet[curCh] = ov ? ovBase : setpointC; chFan[curCh] = fanCmdPct; }
 
 // =====================================================================
 //  Rotary encoders (KY-040)
@@ -563,6 +587,7 @@ struct Encoder {
   bool swPressedEvent;
   uint32_t lastDetentMs;
   bool swShortEvent;
+  bool swLongDone, swLongEvent;
 };
 static Encoder encT = {PIN_ENT_CLK, PIN_ENT_DT, PIN_ENT_SW, ENC_TEMP_INVERT, 0, 0, false, false, 0, 0, false, 0, false};
 static Encoder encF = {PIN_ENF_CLK, PIN_ENF_DT, PIN_ENF_SW, ENC_FAN_INVERT, 0, 0, false, false, 0, 0, false, 0, false};
@@ -600,9 +625,10 @@ static void encPollSwitch(Encoder &e, uint32_t now) {
   if (pressed != e.swLast) { e.swLast = pressed; e.swChangeMs = now; }
   if ((now - e.swChangeMs) > 30 && pressed != e.swStable) {
     e.swStable = pressed;
-    if (pressed) { e.swPressMs = now; e.swPressedEvent = true; }
+    if (pressed) { e.swPressMs = now; e.swPressedEvent = true; e.swLongDone = false; }
     else if (now - e.swPressMs < SHORT_PRESS_MS) e.swShortEvent = true;
   }
+  if (e.swStable && !e.swLongDone && now - e.swPressMs >= 800) { e.swLongDone = true; e.swLongEvent = true; }
 }
 
 // =====================================================================
@@ -612,6 +638,7 @@ static bool touchLast = false, touchStable = false, reedLast = false, reedStable
 static bool touchFired = true;          // true at boot: a finger/object already there is ignored
 static uint32_t touchChg = 0, touchDownMs = 0, reedChg = 0, lastToggleMs = 0, petUntil = 0;
 static bool toggleReq = false;
+static uint8_t petCount = 0;
 static int8_t reedReq = 0;
 
 static void pollOnOff(uint32_t now) {
@@ -620,7 +647,7 @@ static void pollOnOff(uint32_t now) {
   if (now - touchChg > 40 && t != touchStable) {
     touchStable = t;
     if (t) { touchDownMs = now; touchFired = false; }
-    else if (!touchFired && now - touchDownMs <= TAP_MAX_MS) petUntil = now + 3000;   // short tap
+    else if (!touchFired && now - touchDownMs <= TAP_MAX_MS) { petUntil = now + 3000; petCount++; }   // short tap
   }
   if (touchStable && !touchFired && now - touchDownMs >= HOLD_MS) {
     touchFired = true;                  // only once per touch
@@ -712,6 +739,7 @@ static void setBacklight(uint8_t v) {
 static void activity(uint32_t now) { lastActivityMs = now; }
 
 static void applyChannel(int c, uint32_t now, bool toast) {
+  ov = OV_NONE;
   curCh = clampi(c, 0, NUM_CH - 1);
   setpointC = chSet[curCh]; fanCmdPct = chFan[curCh];
   g_setpoint = setpointC;
@@ -722,6 +750,7 @@ static void applyChannel(int c, uint32_t now, bool toast) {
 
 static void startHeating(uint32_t now) {
   mode = M_HEAT;
+  SensorSnap st = getSensor(); heatFrom = st.valid ? st.real : 25; heatStartMs = now;
   pid.reset(); peakActive = false; peakLocked = false; peakRunMs = 0;
   fast = false;
   reachedArmed = true; lastDuty = 0;
@@ -731,6 +760,8 @@ static void startHeating(uint32_t now) {
   BEEP(BP_ON);
 }
 static void startCooling(uint32_t now) {
+  endOverride();
+  SensorSnap st = getSensor(); coolFrom = st.valid ? st.raw : 300;
   mode = M_COOL; coolOkSince = 0; lastDuty = 0; peakActive = false;
   fast = false;
   activity(now);
@@ -744,7 +775,8 @@ static void heatStep(float temp, float dt) {
 
   if (setpointC != prevSp) {
     prevSp = setpointC;
-    peakLocked = false; peakRunMs = 0; reachedArmed = true;
+    peakLocked = false; peakRunMs = 0;
+    if (fabsf(err) > 8.0f) reachedArmed = true;     // no repeat beep on small knob changes
   }
 
   float pidDuty = pid.step(setpointC, temp, dt, !fast, NORMAL_MAX_DUTY);
@@ -781,6 +813,34 @@ static void heatStep(float temp, float dt) {
   } else if (!reachedArmed && err > 15.0f) reachedArmed = true;
 }
 
+static void startBoost(uint32_t now) {
+  if (ov == OV_BOOST) { endOverride(); BEEP(BP_TICK); }
+  else {
+    endOverride(); ovBase = setpointC; ov = OV_BOOST; ovUntil = now + BOOST_MS;
+    setpointC = clampi(setpointC + BOOST_ADD_C, SET_MIN_C, SET_MAX_C); g_setpoint = setpointC; BEEP(BP_ON);
+  }
+  activity(now);
+}
+static void setStage(uint8_t n, uint32_t now) {
+  profStage = n; stageStart = now; holdStart = 0;
+  setpointC = n < 2 ? min(PROF_TEMP[n], ovBase) : ovBase; g_setpoint = setpointC;
+  activity(now); BEEP(BP_TICK);
+}
+static void toggleProfile(uint32_t now) {
+  if (ov == OV_PROF) { endOverride(); BEEP(BP_OFF); activity(now); return; }
+  endOverride(); ovBase = setpointC; ov = OV_PROF; setStage(0, now);
+}
+static void overrideTick(uint32_t now, const SensorSnap &s) {
+  if (ov == OV_BOOST && (int32_t)(now - ovUntil) >= 0) { endOverride(); BEEP(BP_TICK); }
+  if (ov != OV_PROF || !s.valid) return;
+  if (!holdStart) {
+    if (s.real >= setpointC - 8) holdStart = now;
+    else if (now - stageStart > STAGE_LIMIT_MS) startCooling(now);     // cannot reach: stop
+  } else if (now - holdStart >= PROF_HOLD_MS[profStage]) {
+    if (profStage < 2) setStage(profStage + 1, now); else startCooling(now);
+  }
+}
+
 static void controlUpdate(uint32_t now) {
   SensorSnap s = getSensor();
   uint8_t fault = g_fault;
@@ -811,6 +871,10 @@ static void controlUpdate(uint32_t now) {
     }
   }
 
+  if (webStopReq) { webStopReq = false; if (mode == M_HEAT) startCooling(now); }
+  static uint8_t seenPet = 0;                      // a tap keeps the heater awake
+  if (petCount != seenPet) { seenPet = petCount; if (mode == M_HEAT) activity(now); }
+
   autoWarnSec = 0;
   if (mode == M_HEAT && autoOffMin > 0) {
     uint32_t lim = (uint32_t)autoOffMin * 60000UL, idle = (int32_t)(now - lastActivityMs) > 0 ? now - lastActivityMs : 0;
@@ -839,6 +903,8 @@ static void controlUpdate(uint32_t now) {
       else if (faultAck && s.valid && s.raw <= COOL_DONE_C) g_clearFault = true;
       break;
     case M_HEAT: {
+      overrideTick(now, s);
+      if (mode != M_HEAT) { reqF = 100; break; }
       reqF = mapFanDisplayToActual(fanCmdPct);
       if (s.valid && s.seq != lastSeq) {
         float dt = clampf((lastSampleMs ? (s.ms - lastSampleMs) : 230) / 1000.0f, 0.05f, 1.0f);
@@ -1232,12 +1298,16 @@ static void drawGraph(int x, int y, int w, int h) {
     for (int yy = bottom - ph; yy < bottom; yy++) hSpan(px, px + 2, yy, rgb565(255, 130, 30), 55);
     if (histT[j] < 0) { have = false; continue; }
     float py = bottom - (histT[j] - lo) * k;
+    for (int yy = max((int)py, oy); yy < min(bottom, oy + STRIP_H); yy++) hSpan(px, px + 2, yy, rgb565(60, 190, 255), 34);
     if (have) lineAA(lx, ly, px, py, 2.2f, rgb565(90, 230, 255));
     lx = px; ly = py; have = true;
   }
   if (have) fillCircleAA(lx, ly, 3.0f, WHITE);
 
-  char b[20]; snprintf(b, sizeof b, "Power %d%%", (int)g_outHeater);
+  char b[32];
+  uint32_t sec = mode == M_HEAT ? (millis() - heatStartMs) / 1000 : 0;
+  if (mode == M_HEAT) snprintf(b, sizeof b, "Power %d%%   %u:%02u", (int)g_outHeater, (unsigned)(sec / 60), (unsigned)(sec % 60));
+  else snprintf(b, sizeof b, "Power %d%%", (int)g_outHeater);
   textL(b, x + 8, y + 16, C_GREY, &FreeSans9pt7b);
 }
 
@@ -1259,6 +1329,19 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
   int live = s.valid ? (int)lroundf(s.real) : 0;
   float tf = s.valid ? clampf(s.real / (float)SET_MAX_C, 0, 1) : 0;
   uint16_t merc = mix565(rgb565(70, 170, 255), rgb565(255, 60, 70), (uint8_t)(tf * 255));
+  if (mode == M_HEAT && now < reachedUntil)
+    for (int i = 0; i < 2; i++) {
+      float ph = fmodf(now / 800.0f + i * 0.5f, 1.0f);
+      ringAA(239, CY, R + 6 + ph * 18, 2.5f, rgb565(80, 255, 160), (uint8_t)(180 * (1.0f - ph)));
+    }
+  if (mode == M_HEAT && g_outHeater > 5) {
+    int n = 2 + (int)g_outHeater / 14;
+    for (int i = 0; i < n; i++) {
+      float ph = fmodf(now / 1300.0f + i * 0.618f, 1.0f);
+      float x = 239 + ((i * 37) % 76 - 38) + 4.0f * sinf(ph * 8 + i);
+      fillCircleAA(x, 126 - ph * 90, 2.6f * (1.0f - ph) + 0.6f, rgb565(255, 140, 40), (uint8_t)(150 * (1.0f - ph)));
+    }
+  }
   arcAA(239, CY, R, 10, tempBarV, rgb565(255, 200, 60), rgb565(255, 50, 80), track);
   float sa = (135.0f + 270.0f * setpointC / SET_MAX_C) * DEG_TO_RAD;   // set marker
   lineAA(239 + (R - 9) * cosf(sa), CY + (R - 9) * sinf(sa),
@@ -1266,6 +1349,7 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
   snprintf(b, sizeof b, "CH%d", curCh + 1);
   fillRRect(219, 30, 40, 21, 8, chColor(curCh));
   textC(b, 239, 46, 0x0000, &FreeSansBold9pt7b);
+  if (ov) textC(ov == OV_BOOST ? "BOOST" : "AUTO", 160, 22, rgb565(255, 150, 40), &FreeSansBold9pt7b);
   snprintf(b, sizeof b, "%d", (adjusting || !s.valid) ? setpointC : live);
   bigValue(239, 80, b, true, !s.valid ? rgb565(255, 70, 70) : (adjusting ? merc : WHITE));
   if (s.valid) {
@@ -1277,25 +1361,51 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
 
   // ---- status pill ----
   const char *txt = ""; uint16_t col = rgb565(40, 230, 70); bool anim = false;
-  static char stBuf[20];
+  static char stBuf[32];
+  float prog = -1;
   if (mode == M_FAULT) { txt = faultName(g_fault); col = rgb565(255, 70, 70); anim = true; }
   else if (autoWarnSec) {
     snprintf(stBuf, sizeof stBuf, "Auto-off in %ds", autoWarnSec); txt = stBuf;
     col = ((now / 500) & 1) ? rgb565(255, 200, 60) : WHITE;
   }
   else if (now < chToastUntil) { snprintf(stBuf, sizeof stBuf, "Channel %d", curCh + 1); txt = stBuf; col = chColor(curCh); }
-  else if (mode == M_COOL) { txt = "Cooling"; col = rgb565(90, 180, 255); anim = true; }
+  else if (mode == M_COOL) {
+    txt = "Cooling"; col = rgb565(90, 180, 255); anim = true;
+    if (s.valid && coolFrom > COOL_DONE_C + 1) {
+      prog = clampf((coolFrom - s.raw) / (coolFrom - COOL_DONE_C), 0, 1);
+      snprintf(stBuf, sizeof stBuf, "Cooling %d%%", (int)(prog * 100)); txt = stBuf;
+    }
+  }
   else if (mode == M_SLEEP) { txt = "Standby"; col = rgb565(170, 150, 255); }
   else if (!s.valid) { txt = "Sensor Error"; col = rgb565(255, 70, 70); }
   else if (now < wakeUntil) { txt = "Starting..."; col = WHITE; anim = true; }
+  else if (g_airLimit) { txt = "Air limit reached"; col = rgb565(255, 200, 60); anim = true; }
+  else if (ov == OV_PROF) {
+    if (holdStart) {
+      uint32_t el = now - holdStart, tot = PROF_HOLD_MS[profStage];
+      prog = clampf(el / (float)tot, 0, 1);
+      snprintf(stBuf, sizeof stBuf, "%s %us", PROF_NAME[profStage], (unsigned)((tot - min(el, tot)) / 1000));
+    } else snprintf(stBuf, sizeof stBuf, "%s...", PROF_NAME[profStage]);
+    txt = stBuf; col = rgb565(255, 160, 40); anim = true;
+  }
+  else if (ov == OV_BOOST) {
+    int32_t left = max((int32_t)0, (int32_t)(ovUntil - now));
+    prog = left / (float)BOOST_MS;
+    snprintf(stBuf, sizeof stBuf, "Boost %ds", (int)(left / 1000)); txt = stBuf; col = rgb565(255, 100, 60); anim = true;
+  }
   else if (s.real > setpointC + 5) { txt = "Cooling down"; col = rgb565(90, 180, 255); anim = true; }
   else if (now < reachedUntil || fabsf(setpointC - s.real) <= 5.0f) { txt = "Hot Air Ready"; anim = true; }
   else if (peakActive) { txt = "Peak Power"; col = rgb565(255, 130, 30); anim = true; }
-  else { txt = "Heating..."; col = rgb565(255, 160, 40); anim = true; }
+  else {
+    col = rgb565(255, 160, 40); anim = true;
+    prog = clampf((s.real - heatFrom) / max(1.0f, setpointC - heatFrom), 0, 1);
+    snprintf(stBuf, sizeof stBuf, "Heating %d%%", (int)(prog * 100)); txt = stBuf;
+  }
 
   uint8_t glow = anim ? (uint8_t)(70 + 60 * (1.0f + sinf(now * 0.005f))) : 80;   // breathing edge
   fillRRect(6, 201, 308, 36, 14, col, glow);
   fillRRect(8, 203, 304, 32, 12, C_PANEL);
+  if (prog > 0.02f) fillRRect(8, 203, 304 * prog, 32, 12, col, 70);
   int tw = textW(txt, &FreeSansBold12pt7b);
   bool icon = tw < 220;
   int total = tw + (icon ? 36 : 0), x0 = 160 - total / 2;
@@ -1406,7 +1516,8 @@ static void renderSettings(const SensorSnap &s) {
       textR(val, 258, y + 15, vc, &FreeSansBold9pt7b);
     } else textR(val, 300, y + 15, vc, &FreeSansBold9pt7b);
   }
-  textC("FAN knob: select  TEMP knob: change", 160, 208, rgb565(120, 125, 150), &FreeSans9pt7b);
+  char hint[48]; snprintf(hint, sizeof hint, "FAN: select  TEMP: change  |  %luh", (unsigned long)(runMin / 60));
+  textC(hint, 160, 208, rgb565(120, 125, 150), &FreeSans9pt7b);
   char f[48];
   snprintf(f, sizeof f, "Sen %d  Real %d  ZC %s  %d%%", s.valid ? (int)s.sensor : 0, s.valid ? (int)s.real : 0,
            micros() - phLastZcUs < 100000 ? "OK" : "--",
@@ -1895,7 +2006,10 @@ static void sleepPrepare(uint32_t now, float dt) {
   else if (idle < 6000)  mood = MOOD_SLEEPY;
   else mood = runDirector(dirSleep, SLEEP_SC, SLEEP_N, now, MOOD_SLEEP, 600, 2000);
   if (idle < 6000) dirReset(dirSleep, -1);
-  if ((int32_t)(petUntil - now) > 0) mood = MOOD_LOVE;      // short tap on the touch pad
+  if ((int32_t)(petUntil - now) > 0) {                     // each tap: a new reaction
+    static const Mood PET[5] = {MOOD_LOVE, MOOD_STAR, MOOD_LAUGH, MOOD_CUTE, MOOD_SHADES};
+    mood = PET[petCount % 5];
+  }
 
   eyeC = PAL[eyeColIdx]; fxC = PAL[fxColIdx];
   eyesUpdate(dt, now, mood);
@@ -1913,6 +2027,10 @@ static void renderSleep(uint32_t now) {
   drawEyeP((80 + 30) * LS + eyes.gLook * LS, cy, -1.0f, 2.0f - hm);
   drawMouth(eyes.mood, now);
   drawDecor(eyes.mood, now);
+  SensorSnap s = getSensor();
+  char b[40];
+  snprintf(b, sizeof b, "CH%d   %dC  |  now %dC", curCh + 1, setpointC, s.valid ? (int)lroundf(s.raw) : 0);
+  textC(b, 160, 234, rgb565(90, 100, 135), &FreeSans9pt7b);
 }
 
 // ---------------------------------------------------------------------
@@ -1947,6 +2065,8 @@ static void uiFrame(uint32_t now) {
   uint32_t el = now - sceneMs;
   uint8_t fadeA = el >= 220 ? 255 : (uint8_t)(el * 255 / 220);
 
+  if (scn == SC_SLEEP && now - lastActivityMs > 300000UL && (int32_t)(petUntil - now) <= 0 && fadeA > 90) fadeA = 90;
+
   if (scn == SC_SLEEP) sleepPrepare(now, dt);
   fanAng += (g_outFan > 1 ? 3.0f + 0.15f * g_outFan : 0.0f) * dt;
   if (fanAng > 6.2832f) fanAng -= 6.2832f;
@@ -1971,7 +2091,8 @@ static void uiFrame(uint32_t now) {
     }
     if (fadeA < 255) { uint16_t *p = fb; for (int k = 0; k < SCR_W * STRIP_H; k++, p++) *p = mix565(0, *p, fadeA); }
     uint32_t h = 2166136261u;
-    for (int k = 0; k < SCR_W * STRIP_H; k++) h = (h ^ fb[k]) * 16777619u;
+    const uint32_t *w32 = (const uint32_t *)fb;               // 2 pixels per step
+    for (int k = 0; k < SCR_W * STRIP_H / 2; k++) { h ^= w32[k]; h = ((h << 5) | (h >> 27)) * 0x9E3779B1u; }
     if (!redrawAll && h == stripHash[i]) continue;
     stripHash[i] = h;
     if (dmaOk) { tft.dmaWait(); tft.pushImageDMA(0, y0, SCR_W, STRIP_H, fb); buf ^= 1; }
@@ -1996,7 +2117,7 @@ static void bootSplash() {
       arcAA(160, 100, 62, 9, e, rgb565(40, 120, 255), rgb565(255, 80, 120), rgb565(22, 32, 64));
       drawFanLogo(160, 100, 38, e * 12.0f, rgb565(90, 200, 255), WHITE);
       textC("SMD BLOWER", 160, 200, WHITE, &FreeSansBold12pt7b);
-      textC("v8.2", 160, 226, C_GREY, &FreeSans9pt7b);
+      textC("v8.3", 160, 226, C_GREY, &FreeSans9pt7b);
       if (dmaOk) { tft.dmaWait(); tft.pushImageDMA(0, y0, SCR_W, STRIP_H, fb); buf ^= 1; }
       else tft.pushImage(0, y0, SCR_W, STRIP_H, fb);
     }
@@ -2020,13 +2141,16 @@ static void handleEncoders(uint32_t now) {
   if (encT.swStable && encF.swStable) {
     comboSeen = true;
     if (!comboStartMs) comboStartMs = now;
-    if (!calUi && now - comboStartMs >= 2000) { calUi = true; calSel = 0; resetArm = 0; BEEP(BP_ON); activity(now); }
+    if (!calUi && now - comboStartMs >= 2000) { if (mode == M_HEAT) startCooling(now); calUi = true; calSel = 0; resetArm = 0; BEEP(BP_ON); activity(now); }
   } else comboStartMs = 0;
 
   bool tShort = encT.swShortEvent, fShort = encF.swShortEvent;
   encT.swShortEvent = encF.swShortEvent = false;
   encT.swPressedEvent = encF.swPressedEvent = false;
+  bool tLong = encT.swLongEvent, fLong = encF.swLongEvent;
+  encT.swLongEvent = encF.swLongEvent = false;
   if (comboSeen) {
+    tLong = fLong = false;
     tShort = fShort = false;
     if (!encT.swStable && !encF.swStable) comboSeen = false;
   }
@@ -2044,6 +2168,9 @@ static void handleEncoders(uint32_t now) {
     return;
   }
 
+  if (mode == M_HEAT && tLong) startBoost(now);
+  if (mode == M_HEAT && fLong) toggleProfile(now);
+  if (dT) endOverride();
   if (tShort) applyChannel((curCh + 1) % NUM_CH, now, true);
   else if (fShort) applyChannel((curCh + NUM_CH - 1) % NUM_CH, now, true);
 
@@ -2073,7 +2200,7 @@ static void serialCmd(char *l) {
   else if (sscanf(l, "inv %d", &n) == 1)  { dispInv = clampi(n, 0, 1);  applyPanelCfg(); markDirty(millis()); }
   else if (sscanf(l, "bgr %d", &n) == 1)  { dispBgr = clampi(n, 0, 1);  applyPanelCfg(); markDirty(millis()); }
   else if (sscanf(l, "flip %d", &n) == 1) { dispFlip = clampi(n, 0, 3); applyPanelCfg(); markDirty(millis()); }
-  else if (sscanf(l, "set %d", &n) == 1)    { setpointC = clampi(n, SET_MIN_C, SET_MAX_C); g_setpoint = setpointC; syncChannel(); markDirty(millis()); }
+  else if (sscanf(l, "set %d", &n) == 1)    { endOverride(); setpointC = clampi(n, SET_MIN_C, SET_MAX_C); g_setpoint = setpointC; syncChannel(); markDirty(millis()); }
   else if (sscanf(l, "fan %d", &n) == 1)    { fanCmdPct = clampi(n, FAN_MIN_PCT, FAN_MAX_PCT); syncChannel(); markDirty(millis()); }
   else if (sscanf(l, "offset %d", &n) == 1) { g_offset = clampi(n, -100, 100); markDirty(millis()); }
   else if (sscanf(l, "fanmin %d", &n) == 1) { g_fanMinPct = clampi(n, 10, 100); markDirty(millis()); }
@@ -2142,27 +2269,32 @@ static WebServer web(80);
 
 static const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>SMD Blower</title><style>
-body{margin:0;padding:16px;background:#04081a;color:#fff;font-family:sans-serif;text-align:center}
-.c{background:#0a1126;border-radius:16px;padding:14px;margin:10px 0}
-.big{font-size:72px;font-weight:700}.s{color:#96a5c8}canvas{width:100%;height:160px}
+body{margin:0 auto;max-width:440px;padding:16px;background:#04081a;color:#fff;font-family:sans-serif;text-align:center}
+.c{background:#0a1126;border-radius:18px;padding:14px;margin:10px 0}.s{color:#96a5c8}
+#d{width:230px;height:230px;border-radius:50%;margin:auto;display:grid;place-items:center}
+#i{width:196px;height:196px;border-radius:50%;background:#04081a;display:grid;place-content:center}
+#t{font-size:58px;font-weight:700}canvas{width:100%}
+button{width:100%;padding:16px;border:0;border-radius:16px;background:#e5364f;color:#fff;font-size:20px;font-weight:700}
 </style></head><body>
-<div class="c"><div class="s">Temperature</div><div class="big" id="t">--</div><div class="s" id="sp"></div></div>
-<div class="c" id="st">Connecting...</div>
-<div class="c" id="x"></div>
+<div id="d"><div id="i"><div id="t">--</div><div class="s" id="sp"></div></div></div>
+<div class="c" id="st">Connecting...</div><div class="c" id="x"></div>
 <div class="c"><canvas id="g" width="600" height="300"></canvas></div>
+<button onclick="fetch('/stop',{method:'POST'})">STOP HEATER</button>
 <script>
 const h=[],$=i=>document.getElementById(i);
 async function tick(){
  try{
   const d=await(await fetch('/data',{signal:AbortSignal.timeout(3000)})).json();
-  $('t').textContent=d.temp<0?'ERR':d.temp+'\u00B0C';
-  $('sp').textContent='Set '+d.set+'\u00B0C  |  CH'+d.ch;
+  $('t').textContent=d.temp<0?'ERR':d.temp+'\u00B0';
+  $('sp').textContent='Set '+d.set+'\u00B0C | CH'+d.ch;
+  const a=Math.max(0,Math.min(d.temp/500,1))*360;
+  $('d').style.background=`conic-gradient(#ffb02e,#ff3250 ${a}deg,#162040 ${a}deg)`;
   $('st').textContent=d.fault||d.mode;
-  $('x').textContent='Fan '+d.fan+'%  |  Heater '+d.heat+'%';
-  h.push(Math.max(d.temp,0));if(h.length>120)h.shift();
+  $('x').textContent=`Fan ${d.fan}% | Heater ${d.heat}% | ${Math.floor(d.sec/60)}:${String(d.sec%60).padStart(2,'0')} | Total ${d.hours} h`;
+  h.push([Math.max(d.temp,0),d.set]);if(h.length>120)h.shift();
   const g=$('g').getContext('2d');g.clearRect(0,0,600,300);
-  g.strokeStyle='#5ae6ff';g.lineWidth=4;g.beginPath();
-  h.forEach((v,i)=>g.lineTo(i*5,296-v*292/550));g.stroke();
+  [['#667099',1],['#5ae6ff',0]].forEach(([c,k])=>{g.strokeStyle=c;g.lineWidth=4;g.beginPath();
+   h.forEach((v,i)=>g.lineTo(i*5,296-v[k]*292/550));g.stroke();});
  }catch(e){$('st').textContent='No connection';}
  setTimeout(tick,1000);
 }
@@ -2172,10 +2304,11 @@ tick();
 static void webData() {
   SensorSnap s = getSensor();
   static const char *mn[] = {"Standby", "Heating", "Cooling", "FAULT"};
-  char j[200];
-  snprintf(j, sizeof j, "{\"temp\":%d,\"set\":%d,\"ch\":%d,\"fan\":%d,\"heat\":%d,\"mode\":\"%s\",\"fault\":\"%s\"}",
+  char j[240];
+  snprintf(j, sizeof j, "{\"temp\":%d,\"set\":%d,\"ch\":%d,\"fan\":%d,\"heat\":%d,\"mode\":\"%s\",\"fault\":\"%s\",\"sec\":%lu,\"hours\":%lu}",
            s.valid ? (int)lroundf(s.real) : -1, setpointC, curCh + 1, fanCmdPct, (int)g_outHeater,
-           mn[mode], faultName(g_fault));
+           mn[mode], faultName(g_fault),
+           (unsigned long)(mode == M_HEAT ? (millis() - heatStartMs) / 1000 : 0), (unsigned long)(runMin / 60));
   web.send(200, "application/json", j);
 }
 
@@ -2189,6 +2322,7 @@ static void webBegin() {
   WiFi.softAP(WIFI_NAME, WIFI_PASS);
   web.on("/", []() { web.send_P(200, "text/html", PAGE); });
   web.on("/data", webData);
+  web.on("/stop", HTTP_POST, []() { webStopReq = true; web.send(200, "text/plain", "ok"); });
   web.begin();
   xTaskCreatePinnedToCore(webTask, "web", 8192, NULL, 1, NULL, 0);
 }
@@ -2248,7 +2382,7 @@ void setup() {
   randomSeed(esp_random());
   activity(millis());
   webBegin();
-  Serial.println(F("SMD Blower ESP32 v8.2 ready. type 'help'"));
+  Serial.println(F("SMD Blower ESP32 v8.3 ready. type 'help'"));
 }
 
 void loop() {
