@@ -4,6 +4,8 @@
  *            reed switch, MAX6675 + K-type, triac/SSR heater, PWM fan, buzzer
  * Libraries: Adafruit GFX Library (canvas + fonts only), TFT_eSPI (display driver)
  *
+ * v9.0  : full phone control + new web dashboard, half-wave zero-cross compensation,
+ *         quick heat, faster braking default, time-to-ready.
  * v8.3  : BOOST (hold Temp button), AUTO reflow profile (hold Fan button), progress status bar,
  *         ready ripple, heat embers, filled graph, session timer, night dim, new web page with STOP,
  *         fixes: heater off in service menu, air-temp limit instead of OVER TEMP trip.
@@ -155,6 +157,8 @@ int  heatMode = 0;          // 0 = phase angle (triac), 1 = ON/OFF window (SSR)
 int  zcOffsetUs = 350;
 int  softStep = 2;          // soft start: max % rise per 10 ms
 int  brakeSec = 4;          // predictive braking time
+bool quickHeat = true;      // less air while far below the target
+static uint32_t lastReachS = 0, zcRate = 0;
 bool reedAuto = REED_AUTO, encInvT = ENC_TEMP_INVERT, encInvF = ENC_FAN_INVERT;
 
 enum Fault : uint8_t { F_NONE = 0, F_SENSOR, F_OVER_SENSOR, F_OVER_REAL, F_OVERSHOOT, F_NO_RISE, F_NO_ZC, F_STUCK };
@@ -242,21 +246,38 @@ static int mapFanDisplayToActual(int disp) {
 // =====================================================================
 static hw_timer_t *phTimer = NULL;
 static volatile uint32_t phDelayUs = 0, phLastZcUs = 0, phFeedMs = 0, phZcCount = 0, phHalfUs = 10000;
+static volatile bool    phHalfWave = false, phSecond = false;
+static volatile uint8_t phLongGaps = 0;
 static float phApplied = 0, phDone = -1;
 static int   phDoneOfs = 0;
 static uint32_t phDoneHalf = 0;
 
 static void IRAM_ATTR phFire() {
-  if (!phDelayUs) return;
+  uint32_t d = phDelayUs;
+  if (!d) return;
   digitalWrite(PIN_HEATER, HIGH);
   delayMicroseconds(100);
   digitalWrite(PIN_HEATER, LOW);
+  if (phHalfWave && !phSecond) {                 // fire the other half cycle too
+    phSecond = true;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    timerAlarm(phTimer, d + phHalfUs, false, 0);
+#else
+    timerAlarmWrite(phTimer, d + phHalfUs, false);
+    timerAlarmEnable(phTimer);
+#endif
+  }
 }
 static void IRAM_ATTR phZeroCross() {
   uint32_t us = micros(), gap = us - phLastZcUs;
   if (gap < 7000) return;                        // noise filter
   phLastZcUs = us;
-  if (gap < 11000) phHalfUs = gap;
+  if (gap < 11000) { phHalfUs = gap; phLongGaps = 0; phHalfWave = false; }
+  else if (gap > 15000 && gap < 23000) {         // one zero-cross per full cycle
+    if (phLongGaps < 10) phLongGaps = phLongGaps + 1;
+    else { phHalfWave = true; phHalfUs = gap / 2; }
+  }
+  phSecond = false;
   phZcCount = phZcCount + 1;
   uint32_t d = phDelayUs;
   if (!d || (int32_t)(millis() - phFeedMs) > 100) return;   // safety task stalled -> off
@@ -492,7 +513,7 @@ static void saveSettings() {
   prefs.putInt("dbgr", dispBgr);
   prefs.putInt("dflp", dispFlip);
   prefs.putInt("hmode", heatMode);  prefs.putInt("zco", zcOffsetUs);
-  prefs.putInt("soft", softStep);   prefs.putInt("brk", brakeSec);
+  prefs.putInt("soft", softStep);   prefs.putInt("brk9", brakeSec); prefs.putBool("qh", quickHeat);
   prefs.putFloat("maxn", NORMAL_MAX_DUTY); prefs.putFloat("maxp", PEAK_MAX_DUTY);
   prefs.putFloat("cool2", COOL_DONE_C);
   prefs.putBool("reed", reedAuto); prefs.putBool("invt2", encInvT); prefs.putBool("invf2", encInvF);
@@ -534,7 +555,8 @@ static void loadSettings() {
   heatMode = clampi(prefs.getInt("hmode", 0), 0, 1);
   zcOffsetUs = clampi(prefs.getInt("zco", 350), 0, 1500);
   softStep = clampi(prefs.getInt("soft", 2), 1, 10);
-  brakeSec = clampi(prefs.getInt("brk", 4), 0, 15);
+  brakeSec = clampi(prefs.getInt("brk9", 2), 0, 15);
+  quickHeat = prefs.getBool("qh", true);
   NORMAL_MAX_DUTY = clampf(prefs.getFloat("maxn", 90), 30, 100);
   PEAK_MAX_DUTY = clampf(prefs.getFloat("maxp", 100), 30, 100);
   COOL_DONE_C = clampf(prefs.getFloat("cool2", 100), 40, 100);
@@ -549,7 +571,6 @@ static uint8_t  ov = OV_NONE, profStage = 0;
 static int      ovBase = 200;
 static uint32_t ovUntil = 0, stageStart = 0, holdStart = 0, heatStartMs = 0;
 static float    heatFrom = 25, coolFrom = 300;
-static volatile bool webStopReq = false;
 static const int      BOOST_ADD_C = 50;
 static const uint32_t BOOST_MS = 30000, STAGE_LIMIT_MS = 150000;
 static const int      PROF_TEMP[2] = {150, 180};                  // preheat, soak; peak = channel temp
@@ -750,7 +771,7 @@ static void applyChannel(int c, uint32_t now, bool toast) {
 
 static void startHeating(uint32_t now) {
   mode = M_HEAT;
-  SensorSnap st = getSensor(); heatFrom = st.valid ? st.real : 25; heatStartMs = now;
+  SensorSnap st = getSensor(); heatFrom = st.valid ? st.real : 25; heatStartMs = now; lastReachS = 0;
   pid.reset(); peakActive = false; peakLocked = false; peakRunMs = 0;
   fast = false;
   reachedArmed = true; lastDuty = 0;
@@ -810,6 +831,7 @@ static void heatStep(float temp, float dt) {
 
   if (reachedArmed && fabsf(err) <= 2.0f) {
     reachedArmed = false; reachedUntil = millis() + 2500; BEEP(BP_REACHED);
+    if (!lastReachS) lastReachS = (millis() - heatStartMs) / 1000 + 1;
   } else if (!reachedArmed && err > 15.0f) reachedArmed = true;
 }
 
@@ -839,6 +861,50 @@ static void overrideTick(uint32_t now, const SensorSnap &s) {
   } else if (now - holdStart >= PROF_HOLD_MS[profStage]) {
     if (profStage < 2) setStage(profStage + 1, now); else startCooling(now);
   }
+}
+
+struct Cmd { char a[8]; float v; };
+static Cmd cmdQ[8];
+static volatile uint8_t cmdHead = 0, cmdTail = 0;
+static volatile uint32_t webPollMs = 0;
+static bool webRun = false;                 // heater was started from the phone
+
+static void webProcess(uint32_t now) {
+  static uint32_t zcT = 0, zcPrev = 0;
+  if (now - zcT >= 1000) { zcT = now; zcRate = phZcCount - zcPrev; zcPrev = phZcCount; }
+  while (cmdTail != cmdHead) {
+    Cmd c = cmdQ[cmdTail]; cmdTail = (cmdTail + 1) % 8;
+    auto is = [&](const char *n) { return !strcmp(c.a, n); };
+    int i = (int)c.v;
+    if (is("off")) { if (mode == M_HEAT) startCooling(now); continue; }
+    if (calUi) continue;                      // service menu owns the settings
+    activity(now);
+    if (is("on")) {
+      if (mode != M_HEAT && mode != M_FAULT && bootDecided && !(reedAuto && reedStable)) {
+        webRun = true; webPollMs = now; startHeating(now);
+      } else BEEP(BP_DENIED);
+    }
+    else if (is("set"))   { endOverride(); setpointC = clampi(i, SET_MIN_C, SET_MAX_C); g_setpoint = setpointC; syncChannel(); adjustUntil = now + 1300; }
+    else if (is("fan"))   { fanCmdPct = clampi(i, FAN_MIN_PCT, FAN_MAX_PCT); syncChannel(); adjustUntil = now + 1300; }
+    else if (is("ch"))    applyChannel(i, now, true);
+    else if (is("boost")) { if (mode == M_HEAT) startBoost(now); }
+    else if (is("prof"))  { if (mode == M_HEAT) toggleProfile(now); }
+    else if (is("ack"))   { if (mode == M_FAULT) faultAck = true; }
+    else if (is("quick")) quickHeat = i != 0;
+    else if (is("mute"))  buzzMute = i != 0;
+    else if (is("aoff"))  autoOffMin = clampi(i, 0, 120);
+    else if (is("brake")) brakeSec = clampi(i, 0, 15);
+    else if (is("fmin"))  g_fanMinPct = clampi(i, 10, 100);
+    else if (is("ofs"))   g_offset = clampi(i, -100, 100);
+    else if (is("maxp"))  PEAK_MAX_DUTY = clampf(c.v, 30, 100);
+    else if (is("kp"))    { Kp = clampf(c.v, 0, 20); pid.reset(); }
+    else if (is("ki"))    { Ki = clampf(c.v, 0, 2); pid.reset(); }
+    else if (is("kd"))    { Kd = clampf(c.v, 0, 60); pid.reset(); }
+    markDirty(now);
+  }
+  // dead-man switch: phone started the heat, phone must stay connected
+  if (mode != M_HEAT) webRun = false;
+  else if (webRun && (int32_t)(now - webPollMs) > 6000) startCooling(now);
 }
 
 static void controlUpdate(uint32_t now) {
@@ -871,7 +937,7 @@ static void controlUpdate(uint32_t now) {
     }
   }
 
-  if (webStopReq) { webStopReq = false; if (mode == M_HEAT) startCooling(now); }
+  webProcess(now);
   static uint8_t seenPet = 0;                      // a tap keeps the heater awake
   if (petCount != seenPet) { seenPet = petCount; if (mode == M_HEAT) activity(now); }
 
@@ -906,6 +972,7 @@ static void controlUpdate(uint32_t now) {
       overrideTick(now, s);
       if (mode != M_HEAT) { reqF = 100; break; }
       reqF = mapFanDisplayToActual(fanCmdPct);
+      if (quickHeat && fast && fanCmdPct > 40 && s.valid && setpointC - s.real > 60) reqF = mapFanDisplayToActual(40);
       if (s.valid && s.seq != lastSeq) {
         float dt = clampf((lastSampleMs ? (s.ms - lastSampleMs) : 230) / 1000.0f, 0.05f, 1.0f);
         lastSeq = s.seq; lastSampleMs = s.ms;
@@ -1357,6 +1424,11 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
     else tempText("SET ", setpointC, 239, 118, C_GREY, &FreeSans9pt7b);
   }
 
+  if (WiFi.softAPgetStationNum()) {                 // phone connected
+    uint16_t wc = webRun ? rgb565(255, 160, 40) : rgb565(80, 240, 160);
+    fillCircleAA(160, 128, 2.5f, wc);
+    smileAA(160, 122, 6, -4, 1.8f, wc); smileAA(160, 118, 11, -6, 1.8f, wc);
+  }
   drawGraph(6, 137, 308, 59);
 
   // ---- status pill ----
@@ -1394,7 +1466,10 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
     snprintf(stBuf, sizeof stBuf, "Boost %ds", (int)(left / 1000)); txt = stBuf; col = rgb565(255, 100, 60); anim = true;
   }
   else if (s.real > setpointC + 5) { txt = "Cooling down"; col = rgb565(90, 180, 255); anim = true; }
-  else if (now < reachedUntil || fabsf(setpointC - s.real) <= 5.0f) { txt = "Hot Air Ready"; anim = true; }
+  else if (now < reachedUntil || fabsf(setpointC - s.real) <= 5.0f) {
+    if (now < reachedUntil && lastReachS) { snprintf(stBuf, sizeof stBuf, "Ready in %us", (unsigned)lastReachS); txt = stBuf; }
+    else txt = "Hot Air Ready";
+    anim = true; }
   else if (peakActive) { txt = "Peak Power"; col = rgb565(255, 130, 30); anim = true; }
   else {
     col = rgb565(255, 160, 40); anim = true;
@@ -2117,7 +2192,7 @@ static void bootSplash() {
       arcAA(160, 100, 62, 9, e, rgb565(40, 120, 255), rgb565(255, 80, 120), rgb565(22, 32, 64));
       drawFanLogo(160, 100, 38, e * 12.0f, rgb565(90, 200, 255), WHITE);
       textC("SMD BLOWER", 160, 200, WHITE, &FreeSansBold12pt7b);
-      textC("v8.3", 160, 226, C_GREY, &FreeSans9pt7b);
+      textC("v9.0", 160, 226, C_GREY, &FreeSans9pt7b);
       if (dmaOk) { tft.dmaWait(); tft.pushImageDMA(0, y0, SCR_W, STRIP_H, fb); buf ^= 1; }
       else tft.pushImage(0, y0, SCR_W, STRIP_H, fb);
     }
@@ -2134,7 +2209,7 @@ static void bootSplash() {
 // =====================================================================
 static uint32_t comboStartMs = 0;
 static bool comboSeen = false;
-static void handleEncoders(uint32_t now) {
+static void handleEncoders(uint32_t now) {   // may clear webRun
   encPollSwitch(encT, now); encPollSwitch(encF, now);
   int32_t dT = encTake(encT), dF = encTake(encF);
 
@@ -2154,6 +2229,8 @@ static void handleEncoders(uint32_t now) {
     tShort = fShort = false;
     if (!encT.swStable && !encF.swStable) comboSeen = false;
   }
+
+  if (dT || dF || tShort || fShort) webRun = false;
 
   if (calUi) {
     if (dF) { calSel = clampi(calSel + (dF > 0 ? 1 : -1), 0, CAL_ITEMS - 1); resetArm = 0; activity(now); }
@@ -2269,47 +2346,95 @@ static WebServer web(80);
 
 static const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>SMD Blower</title><style>
-body{margin:0 auto;max-width:440px;padding:16px;background:#04081a;color:#fff;font-family:sans-serif;text-align:center}
-.c{background:#0a1126;border-radius:18px;padding:14px;margin:10px 0}.s{color:#96a5c8}
-#d{width:230px;height:230px;border-radius:50%;margin:auto;display:grid;place-items:center}
-#i{width:196px;height:196px;border-radius:50%;background:#04081a;display:grid;place-content:center}
-#t{font-size:58px;font-weight:700}canvas{width:100%}
-button{width:100%;padding:16px;border:0;border-radius:16px;background:#e5364f;color:#fff;font-size:20px;font-weight:700}
+*{box-sizing:border-box}body{margin:0 auto;max-width:460px;padding:14px;color:#fff;font-family:system-ui,sans-serif;background:radial-gradient(circle at 50% 0,#17245a,#04081a 60%) fixed #04081a}
+.c{background:#ffffff0d;border:1px solid #ffffff1a;border-radius:22px;padding:14px;margin:12px 0}
+.s{color:#96a5c8;font-size:13px}.r{display:flex;gap:8px;align-items:center}
+button{flex:1;border:0;border-radius:14px;padding:14px 6px;background:#ffffff17;color:#fff;font-size:15px;font-weight:700;transition:.2s}
+button:active{transform:scale(.94)}button.on{background:linear-gradient(135deg,#ff9d2e,#ff3d6e);box-shadow:0 0 18px #ff5a4a88}
+#go{padding:18px;font-size:19px;width:100%;background:linear-gradient(135deg,#21c98b,#2779ff)}#go.on{background:linear-gradient(135deg,#ff3d6e,#c81e3c)}
+svg{display:block;margin:auto;width:270px}#arc{transition:stroke-dashoffset .9s;filter:drop-shadow(0 0 6px #ff7a3a)}
+.hot #arc{animation:p 1.4s infinite alternate}@keyframes p{to{filter:drop-shadow(0 0 16px #ff3d6e)}}
+text{fill:#fff;text-anchor:middle;font-weight:800}input[type=range]{width:100%;accent-color:#ff8a3a;height:34px}
+input[type=number]{width:100%;background:#0006;color:#fff;border:1px solid #fff3;border-radius:10px;padding:9px}
+canvas{width:100%;display:block}.g{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
 </style></head><body>
-<div id="d"><div id="i"><div id="t">--</div><div class="s" id="sp"></div></div></div>
-<div class="c" id="st">Connecting...</div><div class="c" id="x"></div>
-<div class="c"><canvas id="g" width="600" height="300"></canvas></div>
-<button onclick="fetch('/stop',{method:'POST'})">STOP HEATER</button>
+<svg viewBox="0 0 200 180"><defs><linearGradient id="q"><stop stop-color="#38a8ff"/><stop offset=".5" stop-color="#ffc23c"/><stop offset="1" stop-color="#ff3250"/></linearGradient></defs>
+<path d="M43 157A80 80 0 1 1 157 157" fill="none" stroke="#1b2752" stroke-width="13" stroke-linecap="round"/>
+<path id="arc" d="M43 157A80 80 0 1 1 157 157" fill="none" stroke="url(#q)" stroke-width="13" stroke-linecap="round" stroke-dasharray="377" stroke-dashoffset="377"/>
+<text id="t" x="100" y="112" font-size="50">--</text><text id="st" x="100" y="138" font-size="13">Connecting</text></svg>
+<button id="go">HOLD TO START</button>
+<div class="c"><div class="r" id="ch"></div>
+<p class="r">Temp <b id="sv"></b></p><input type="range" id="set" min="100" max="500" step="5">
+<p class="r">Fan <b id="fv"></b></p><input type="range" id="fan" min="10" max="100" step="5">
+<div class="r"><button id="boost">BOOST</button><button id="prof">AUTO</button><button id="quick">QUICK</button></div></div>
+<div class="c"><canvas id="g" width="600" height="300"></canvas><div class="s">Blue: temperature, dashed: set, orange: power</div></div>
+<div class="c s" id="x"></div>
+<details class="c"><summary>Settings</summary><div class="g" id="cfg"></div><p class="r"><button id="mute">Buzzer</button><button id="ack">Clear fault</button></p></details>
 <script>
-const h=[],$=i=>document.getElementById(i);
+const $=i=>document.getElementById(i),h=[];let d={},busy={},hold;
+const send=(a,v=0)=>fetch('/cmd?a='+a+'&v='+v,{method:'POST'}).catch(()=>{});
+for(let i=0;i<4;i++){const b=document.createElement('button');b.onclick=()=>send('ch',i);$('ch').append(b)}
+for(const id of['set','fan']){const e=$(id);e.oninput=()=>{busy[id]=1;$(id=='set'?'sv':'fv').textContent=e.value};
+ e.onchange=async()=>{await send(id,e.value);setTimeout(()=>busy[id]=0,800)}}
+const K={aoff:'Auto-off min',brake:'Brake s',fmin:'Fan min %',ofs:'Offset C',maxp:'Max boost %',kp:'Kp',ki:'Ki',kd:'Kd'};
+for(const k in K){const l=document.createElement('label');l.className='s';l.textContent=K[k];const n=document.createElement('input');n.type='number';n.step='any';n.id=k;n.onchange=()=>send(k,n.value);l.append(n);$('cfg').append(l)}
+$('boost').onclick=()=>send('boost');$('prof').onclick=()=>send('prof');$('ack').onclick=()=>send('ack');
+$('quick').onclick=()=>send('quick',d.quick?0:1);$('mute').onclick=()=>send('mute',d.mute?0:1);
+const go=$('go');
+go.onpointerdown=()=>{if(d.run){send('off');return}go.textContent='KEEP HOLDING...';hold=setTimeout(()=>{hold=0;send('on')},1000)};
+go.onpointerup=go.onpointerleave=go.onpointercancel=()=>clearTimeout(hold);go.oncontextmenu=e=>e.preventDefault();go.style.userSelect='none';go.style.touchAction='none';
+function draw(){const g=$('g').getContext('2d');g.clearRect(0,0,600,300);g.font='18px sans-serif';
+ const top=Math.ceil((Math.max(200,...h.map(v=>Math.max(v.temp,v.set)))+30)/100)*100,Y=v=>290-v/top*270,X=i=>600-(h.length-1-i)*5;
+ g.strokeStyle='#ffffff18';g.fillStyle='#96a5c8';g.lineWidth=1;g.setLineDash([]);
+ for(let v=0;v<=top;v+=100){g.beginPath();g.moveTo(0,Y(v));g.lineTo(600,Y(v));g.stroke();g.fillText(v,4,Y(v)-4)}
+ const line=(f,c,w,fill)=>{g.beginPath();h.forEach((v,i)=>g.lineTo(X(i),f(v)));g.strokeStyle=c;g.lineWidth=w;g.stroke();
+  if(fill){g.lineTo(600,290);g.lineTo(X(0),290);g.fillStyle=fill;g.fill()}};
+ line(v=>290-v.heat*.9,'#ff9d2e',2,'#ff9d2e30');
+ const gr=g.createLinearGradient(0,0,0,290);gr.addColorStop(0,'#5ae6ff66');gr.addColorStop(1,'#5ae6ff00');
+ line(v=>Y(Math.max(v.temp,0)),'#5ae6ff',4,gr);g.setLineDash([9,8]);line(v=>Y(v.set),'#fff9',2)}
 async function tick(){
- try{
-  const d=await(await fetch('/data',{signal:AbortSignal.timeout(3000)})).json();
-  $('t').textContent=d.temp<0?'ERR':d.temp+'\u00B0';
-  $('sp').textContent='Set '+d.set+'\u00B0C | CH'+d.ch;
-  const a=Math.max(0,Math.min(d.temp/500,1))*360;
-  $('d').style.background=`conic-gradient(#ffb02e,#ff3250 ${a}deg,#162040 ${a}deg)`;
-  $('st').textContent=d.fault||d.mode;
-  $('x').textContent=`Fan ${d.fan}% | Heater ${d.heat}% | ${Math.floor(d.sec/60)}:${String(d.sec%60).padStart(2,'0')} | Total ${d.hours} h`;
-  h.push([Math.max(d.temp,0),d.set]);if(h.length>120)h.shift();
-  const g=$('g').getContext('2d');g.clearRect(0,0,600,300);
-  [['#667099',1],['#5ae6ff',0]].forEach(([c,k])=>{g.strokeStyle=c;g.lineWidth=4;g.beginPath();
-   h.forEach((v,i)=>g.lineTo(i*5,296-v[k]*292/550));g.stroke();});
- }catch(e){$('st').textContent='No connection';}
- setTimeout(tick,1000);
-}
+ try{d=await(await fetch('/data',{signal:AbortSignal.timeout(3000)})).json();
+  $('t').textContent=d.temp<0?'ERR':d.temp+'\u00B0';$('st').textContent=d.fault||d.mode;
+  $('arc').style.strokeDashoffset=377*(1-Math.max(0,Math.min(d.temp/500,1)));
+  document.body.className=d.run?'hot':'';go.className=d.run?'on':'';if(!hold)go.textContent=d.run?'STOP':'HOLD TO START';
+  if(!busy.set){$('set').value=d.set;$('sv').textContent=d.set+'\u00B0C'}
+  if(!busy.fan){$('fan').value=d.fan;$('fv').textContent=d.fan+'%'}
+  [...$('ch').children].forEach((b,i)=>{b.textContent='CH'+(i+1)+' '+d.chs[i]+'\u00B0';b.className=i==d.ch?'on':''});
+  $('boost').className=d.ov==1?'on':'';$('prof').className=d.ov==2?'on':'';$('quick').className=d.quick?'on':'';
+  $('mute').textContent=d.mute?'Buzzer off':'Buzzer on';
+  for(const k in K)if(document.activeElement!=$(k))$(k).value=d[k];
+  $('x').textContent=`Heater ${d.heat}% | ${Math.floor(d.sec/60)}m ${d.sec%60}s | Ready in ${d.reach||'-'} s | Sensor ${d.raw}\u00B0 | ZC ${d.zc}/s${d.half?' (half-wave fix on)':''} | Total ${d.hours} h`;
+  h.push(d);if(h.length>121)h.shift();draw();
+ }catch(e){$('st').textContent='No connection'}
+ setTimeout(tick,1000)}
 tick();
 </script></body></html>)HTML";
 
 static void webData() {
   SensorSnap s = getSensor();
+  webPollMs = millis();
   static const char *mn[] = {"Standby", "Heating", "Cooling", "FAULT"};
-  char j[240];
-  snprintf(j, sizeof j, "{\"temp\":%d,\"set\":%d,\"ch\":%d,\"fan\":%d,\"heat\":%d,\"mode\":\"%s\",\"fault\":\"%s\",\"sec\":%lu,\"hours\":%lu}",
-           s.valid ? (int)lroundf(s.real) : -1, setpointC, curCh + 1, fanCmdPct, (int)g_outHeater,
-           mn[mode], faultName(g_fault),
-           (unsigned long)(mode == M_HEAT ? (millis() - heatStartMs) / 1000 : 0), (unsigned long)(runMin / 60));
+  char j[560];
+  snprintf(j, sizeof j,
+    "{\"temp\":%d,\"raw\":%d,\"set\":%d,\"ch\":%d,\"chs\":[%d,%d,%d,%d],\"fan\":%d,\"heat\":%d,\"mode\":\"%s\",\"fault\":\"%s\","
+    "\"run\":%d,\"ov\":%d,\"quick\":%d,\"mute\":%d,\"sec\":%lu,\"reach\":%lu,\"zc\":%lu,\"half\":%d,\"hours\":%lu,"
+    "\"aoff\":%d,\"brake\":%d,\"fmin\":%d,\"ofs\":%d,\"maxp\":%d,\"kp\":%.2f,\"ki\":%.2f,\"kd\":%.2f}",
+    s.valid ? (int)lroundf(s.real) : -1, s.valid ? (int)s.raw : -1, setpointC, curCh, chSet[0], chSet[1], chSet[2], chSet[3],
+    fanCmdPct, (int)g_outHeater, mn[mode], faultName(g_fault), mode == M_HEAT, (int)ov, quickHeat, buzzMute,
+    (unsigned long)(mode == M_HEAT ? (millis() - heatStartMs) / 1000 : 0), (unsigned long)lastReachS,
+    (unsigned long)zcRate, (int)phHalfWave, (unsigned long)(runMin / 60),
+    autoOffMin, brakeSec, (int)g_fanMinPct, (int)g_offset, (int)PEAK_MAX_DUTY, Kp, Ki, Kd);
   web.send(200, "application/json", j);
+}
+
+static void webCmd() {
+  uint8_t next = (cmdHead + 1) % 8;
+  if (next != cmdTail && web.hasArg("a")) {
+    snprintf(cmdQ[cmdHead].a, sizeof cmdQ[cmdHead].a, "%s", web.arg("a").c_str());
+    cmdQ[cmdHead].v = web.arg("v").toFloat();
+    cmdHead = next;
+  }
+  web.send(200, "text/plain", "ok");
 }
 
 // own low-priority task, so a slow phone can never stall loop() or the safety task
@@ -2322,7 +2447,7 @@ static void webBegin() {
   WiFi.softAP(WIFI_NAME, WIFI_PASS);
   web.on("/", []() { web.send_P(200, "text/html", PAGE); });
   web.on("/data", webData);
-  web.on("/stop", HTTP_POST, []() { webStopReq = true; web.send(200, "text/plain", "ok"); });
+  web.on("/cmd", HTTP_POST, webCmd);
   web.begin();
   xTaskCreatePinnedToCore(webTask, "web", 8192, NULL, 1, NULL, 0);
 }
@@ -2382,7 +2507,7 @@ void setup() {
   randomSeed(esp_random());
   activity(millis());
   webBegin();
-  Serial.println(F("SMD Blower ESP32 v8.3 ready. type 'help'"));
+  Serial.println(F("SMD Blower ESP32 v9.0 ready. type 'help'"));
 }
 
 void loop() {
