@@ -4,7 +4,7 @@
  *            reed switch, MAX6675 + K-type, triac/SSR heater, PWM fan, buzzer
  * Libraries: Adafruit GFX Library (canvas + fonts only), TFT_eSPI (display driver)
  *
- * v9.0  : full phone control + new web dashboard, half-wave zero-cross compensation,
+ * v10.0  : full phone control + new web dashboard, half-wave zero-cross compensation,
  *         quick heat, faster braking default, time-to-ready.
  * v8.3  : BOOST (hold Temp button), AUTO reflow profile (hold Fan button), progress status bar,
  *         ready ripple, heat embers, filled graph, session timer, night dim, new web page with STOP,
@@ -129,7 +129,7 @@ const uint32_t CTRL_STALE_MS   = 600;
 const uint32_t NO_RISE_WIN_MS  = 30000;
 const float    NO_RISE_MIN_C   = 3.0f;
 const float    NO_RISE_BELOW_C = 150.0f;
-const float    HOT_FAN_HYST_C  = 10.0f;
+const float    HOT_FAN_HYST_C  = 40.0f;   // fan restarts only if the gun really reheats
 
 // =====================================================================
 //  Helpers
@@ -481,6 +481,8 @@ int      chSet[NUM_CH], chFan[NUM_CH];
 int      curCh = 0;
 int      autoOffMin = AUTO_OFF_DEFAULT_MIN;
 bool     buzzMute = false;
+int      postSec = 20;            // fan after-run below "cool done"
+bool     chLock = true;           // knobs do not overwrite channel presets
 uint32_t runMin = 0, runAccMs = 0;
 
 int dispInv = DISPLAY_INVERT, dispBgr = DISPLAY_BGR, dispFlip = DISPLAY_FLIP;
@@ -505,6 +507,7 @@ static void saveSettings() {
   }
   prefs.putInt("ch", curCh);
   prefs.putInt("aoff", autoOffMin);
+  prefs.putInt("post", postSec);  prefs.putBool("lock", chLock);
   prefs.putBool("mute", buzzMute);
   prefs.putUInt("runm", runMin);
   prefs.putInt("eyec", eyeColIdx);
@@ -546,6 +549,8 @@ static void loadSettings() {
   setpointC = chSet[curCh]; fanCmdPct = chFan[curCh];
   autoOffMin = clampi(prefs.getInt("aoff", AUTO_OFF_DEFAULT_MIN), 0, 120);
   buzzMute = prefs.getBool("mute", false);
+  postSec = clampi(prefs.getInt("post", 20), 0, 120);
+  chLock = prefs.getBool("lock", true);
   runMin = prefs.getUInt("runm", 0);
   eyeColIdx = clampi(prefs.getInt("eyec", 0), 0, PAL_N - 1);
   fxColIdx  = clampi(prefs.getInt("fxc", 0), 0, PAL_N - 1);
@@ -581,7 +586,7 @@ static void endOverride() {
   if (ov == OV_NONE) return;
   ov = OV_NONE; setpointC = ovBase; g_setpoint = setpointC;
 }
-static void syncChannel() { chSet[curCh] = ov ? ovBase : setpointC; chFan[curCh] = fanCmdPct; }
+static void syncChannel() { if (chLock) return; chSet[curCh] = ov ? ovBase : setpointC; chFan[curCh] = fanCmdPct; }
 
 // =====================================================================
 //  Rotary encoders (KY-040)
@@ -863,8 +868,9 @@ static void overrideTick(uint32_t now, const SensorSnap &s) {
   }
 }
 
+static void applyPanelCfg();
 struct Cmd { char a[8]; float v; };
-static Cmd cmdQ[8];
+static Cmd cmdQ[32];
 static volatile uint8_t cmdHead = 0, cmdTail = 0;
 static volatile uint32_t webPollMs = 0;
 static bool webRun = false;                 // heater was started from the phone
@@ -873,7 +879,7 @@ static void webProcess(uint32_t now) {
   static uint32_t zcT = 0, zcPrev = 0;
   if (now - zcT >= 1000) { zcT = now; zcRate = phZcCount - zcPrev; zcPrev = phZcCount; }
   while (cmdTail != cmdHead) {
-    Cmd c = cmdQ[cmdTail]; cmdTail = (cmdTail + 1) % 8;
+    Cmd c = cmdQ[cmdTail]; cmdTail = (cmdTail + 1) % 32;
     auto is = [&](const char *n) { return !strcmp(c.a, n); };
     int i = (int)c.v;
     if (is("off")) { if (mode == M_HEAT) startCooling(now); continue; }
@@ -900,6 +906,32 @@ static void webProcess(uint32_t now) {
     else if (is("kp"))    { Kp = clampf(c.v, 0, 20); pid.reset(); }
     else if (is("ki"))    { Ki = clampf(c.v, 0, 2); pid.reset(); }
     else if (is("kd"))    { Kd = clampf(c.v, 0, 60); pid.reset(); }
+    else if (is("maxn"))  NORMAL_MAX_DUTY = clampf(c.v, 30, 100);
+    else if (is("cal"))   g_calOn = i != 0;
+    else if (is("hmode")) heatMode = clampi(i, 0, 1);
+    else if (is("zc"))    zcOffsetUs = clampi(i, 0, 1500);
+    else if (is("soft"))  softStep = clampi(i, 1, 10);
+    else if (is("coolt")) COOL_DONE_C = clampf(c.v, 40, 100);
+    else if (is("post"))  postSec = clampi(i, 0, 120);
+    else if (is("lock"))  chLock = i != 0;
+    else if (is("reed"))  reedAuto = i != 0;
+    else if (is("invt"))  encInvT = i != 0;
+    else if (is("invf"))  encInvF = i != 0;
+    else if (is("eye"))   eyeColIdx = clampi(i, 0, PAL_N - 1);
+    else if (is("fx"))    fxColIdx = clampi(i, 0, PAL_N - 1);
+    else if (is("dinv"))  { dispInv = i != 0; applyPanelCfg(); }
+    else if (is("dbgr"))  { dispBgr = i != 0; applyPanelCfg(); }
+    else if (is("flip"))  { dispFlip = clampi(i, 0, 3); applyPanelCfg(); }
+    else if (is("rst"))   { if (i == 5 && mode != M_HEAT) { prefs.clear(); delay(200); ESP.restart(); } }
+    else if (c.a[0] == 't' && c.a[1] >= '0' && c.a[1] <= '2' && c.a[2] >= '0' && c.a[2] <= '8')
+      calRealTbl[c.a[1] - '0'][c.a[2] - '0'] = clampi(i, 0, 900);
+    else if (c.a[0] == 'c' && c.a[1] >= '0' && c.a[1] <= '3') {   // channel preset
+      int n = c.a[1] - '0';
+      if (c.a[2] == 't') {
+        chSet[n] = clampi(i, SET_MIN_C, SET_MAX_C);
+        if (n == curCh) { endOverride(); setpointC = chSet[n]; g_setpoint = setpointC; }
+      } else { chFan[n] = clampi(i, FAN_MIN_PCT, FAN_MAX_PCT); if (n == curCh) fanCmdPct = chFan[n]; }
+    }
     markDirty(now);
   }
   // dead-man switch: phone started the heat, phone must stay connected
@@ -960,8 +992,8 @@ static void controlUpdate(uint32_t now) {
       reqF = 100;
       if (s.valid && s.raw <= COOL_DONE_C) {
         if (!coolOkSince) coolOkSince = now;
-        else if (now - coolOkSince >= 2000) { mode = M_SLEEP; activity(now); }
-      } else coolOkSince = 0;
+      } else if (!s.valid || s.raw > COOL_DONE_C + 3) coolOkSince = 0;
+      if (coolOkSince && now - coolOkSince >= 2000UL + postSec * 1000UL) { mode = M_SLEEP; activity(now); }
       break;
     case M_FAULT:
       reqF = 100;
@@ -1042,6 +1074,20 @@ static inline uint16_t mix565(uint16_t bg, uint16_t fg, uint8_t a) {
 }
 static inline bool rowVis(int y0, int y1) { return y1 >= oy && y0 < oy + STRIP_H; }
 
+// Fast polynomial atan2 in degrees (~5x faster than atan2f, <0.02 deg error)
+static inline float fastAtan2Deg(float y, float x) {
+  float ax = fabsf(x), ay = fabsf(y);
+  float mn = min(ax, ay), mx = max(ax, ay);
+  if (mx < 1e-6f) return 0.0f;
+  float a = mn / mx;
+  float s = a * a;
+  float r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
+  if (ay > ax) r = 1.57079637f - r;
+  if (x < 0)   r = 3.14159274f - r;
+  if (y < 0)   r = -r;
+  return r * 57.2957795f;
+}
+
 static inline void putPx(int x, int y, uint16_t c, uint8_t a) {
   y -= oy;
   if ((unsigned)x >= SCR_W || (unsigned)y >= STRIP_H) return;
@@ -1082,6 +1128,32 @@ static void fillRRect(float x, float y, float w, float h, float r, uint16_t c, u
     spanAA(x + inset, x + w - inset, py, c, (uint8_t)(a * vc));
   }
 }
+
+// 1px sleek anti-aliased rounded rectangle border (for glass cards & pills)
+static void strokeRRect(float x, float y, float w, float h, float r, uint16_t c, uint8_t a = 255) {
+  if (w <= 2 || h <= 2 || a == 0) return;
+  int ys = max((int)floorf(y), oy), ye = min((int)ceilf(y + h), oy + STRIP_H);
+  r = min(r, min(w, h) * 0.5f);
+  float ri = max(0.0f, r - 1.2f);
+  for (int py = ys; py < ye; py++) {
+    float yc = py + 0.5f;
+    float dy = 0;
+    if (yc < y + r) dy = y + r - yc; else if (yc > y + h - r) dy = yc - (y + h - r);
+    if (yc < y + 1.2f || yc > y + h - 1.2f) {
+      float ins = dy > 0 ? r - sqrtf(max(0.0f, r * r - dy * dy)) : 0;
+      spanAA(x + ins, x + w - ins, py, c, a);
+    } else if (dy > 0) {
+      float outIns = r - sqrtf(max(0.0f, r * r - dy * dy));
+      float inIns  = (dy < ri) ? (r - sqrtf(max(0.0f, ri * ri - dy * dy))) : (outIns + 1.3f);
+      spanAA(x + outIns, x + inIns, py, c, a);
+      spanAA(x + w - inIns, x + w - outIns, py, c, a);
+    } else {
+      spanAA(x, x + 1.15f, py, c, a);
+      spanAA(x + w - 1.15f, x + w, py, c, a);
+    }
+  }
+}
+
 static void fillCircleAA(float cx, float cy, float r, uint16_t c, uint8_t a = 255) {
   int ys = max((int)floorf(cy - r - 1), oy), ye = min((int)ceilf(cy + r + 1), oy + STRIP_H);
   for (int py = ys; py < ye; py++) {
@@ -1110,6 +1182,7 @@ static void ringAA(float cx, float cy, float r, float th, uint16_t c, uint8_t a 
 }
 static void lineAA(float x0, float y0, float x1, float y1, float th, uint16_t c, uint8_t a = 255) {
   float r = th * 0.5f;
+  float rlim = r + 0.5f, rlim2 = rlim * rlim;
   int xs = max(0, (int)floorf(min(x0, x1) - r - 1)), xe = min(SCR_W, (int)ceilf(max(x0, x1) + r + 1));
   int ys = max((int)floorf(min(y0, y1) - r - 1), oy), ye = min((int)ceilf(max(y0, y1) + r + 1), oy + STRIP_H);
   float dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy;
@@ -1118,7 +1191,9 @@ static void lineAA(float x0, float y0, float x1, float y1, float th, uint16_t c,
       float qx = px + 0.5f - x0, qy = py + 0.5f - y0;
       float t = l2 > 0 ? clampf((qx * dx + qy * dy) / l2, 0, 1) : 0;
       float ex = qx - t * dx, ey = qy - t * dy;
-      float cov = clampf(r + 0.5f - sqrtf(ex * ex + ey * ey), 0, 1);
+      float d2 = ex * ex + ey * ey;
+      if (d2 >= rlim2) continue;                    // skip sqrtf for outside pixels
+      float cov = clampf(rlim - sqrtf(d2), 0, 1);
       if (cov > 0) putPx(px, py, c, (uint8_t)(a * cov));
     }
   }
@@ -1274,6 +1349,10 @@ static void drawWaves(int x, int y, uint16_t col, bool anim, uint32_t now) {
 
 static float fanAng = 0;
 static float fanBarV = 0, fanBarVel = 0, tempBarV = 0, tempBarVel = 0;
+static float dispSetV = 200, dispSetVel = 0, dispFanV = 50, dispFanVel = 0;
+static float uiSlideY = 0, menuSelY = 0, menuSelVel = 0;
+static uint32_t setAdjMs = 0, fanAdjMs = 0;
+
 static float uiSmooth(float cur, float tgt, float &vel, float st, float dt) {
   float om = 2.0f / st, x = om * dt;
   float ex = 1.0f / (1.0f + x + 0.48f * x * x + 0.235f * x * x * x);
@@ -1301,7 +1380,25 @@ static void histUpdate(uint32_t now) {
   if (histCnt < HIST_N) histCnt++;
 }
 
-// 270 degree anti-aliased gauge with colour gradient and round ends
+// Radial scale ticks around a 270 deg gauge (lit as value rises)
+static void arcTicks(float cx, float cy, float rIn, int count, int majorEvery,
+                     float frac, uint16_t c0, uint16_t c1, uint16_t cDim) {
+  if (!rowVis((int)(cy - rIn - 8), (int)(cy + rIn + 8))) return;
+  float lit = clampf(frac, 0, 1) * count;
+  for (int i = 0; i <= count; i++) {
+    bool major = (i % majorEvery) == 0;
+    float a = (135.0f + 270.0f * i / count) * DEG_TO_RAD;
+    float ca = cosf(a), sa = sinf(a);
+    float r0 = rIn, r1 = rIn + (major ? 4.8f : 2.6f);
+    float y0 = cy + r0 * sa, y1 = cy + r1 * sa;
+    if (!rowVis((int)min(y0, y1) - 2, (int)max(y0, y1) + 2)) continue;
+    bool on = (i <= lit + 0.05f);
+    uint16_t col = on ? mix565(c0, c1, (uint8_t)(i * 255 / count)) : cDim;
+    lineAA(cx + r0 * ca, y0, cx + r1 * ca, y1, major ? 1.7f : 1.1f, col, on ? 220 : 120);
+  }
+}
+
+// 270 degree anti-aliased gauge with fast atan2, colour gradient and glowing tip
 static void arcAA(float cx, float cy, float r, float th, float frac,
                   uint16_t c0, uint16_t c1, uint16_t track) {
   float ro = r + th * 0.5f, ri = r - th * 0.5f;
@@ -1320,7 +1417,7 @@ static void arcAA(float cx, float cy, float r, float th, float frac,
       float d = sqrtf(dx * dx + dy * dy);
       float cov = clampf(th * 0.5f + 0.5f - fabsf(d - r), 0, 1);
       if (cov <= 0) continue;
-      float rel = atan2f(dy, dx) * RAD_TO_DEG - 135.0f;
+      float rel = fastAtan2Deg(dy, dx) - 135.0f;
       if (rel < 0) rel += 360.0f;
       if (rel > 270.0f) continue;
       uint16_t c = rel <= end ? mix565(c0, c1, (uint8_t)(rel * 255.0f / 270.0f)) : track;
@@ -1334,15 +1431,21 @@ static void arcAA(float cx, float cy, float r, float th, float frac,
     float a = (135.0f + end) * DEG_TO_RAD;
     float tx = cx + r * cosf(a), ty = cy + r * sinf(a);
     uint16_t tc = mix565(c0, c1, (uint8_t)(end * 255.0f / 270.0f));
-    fillCircleAA(tx, ty, th * 1.1f, tc, 60);
-    fillCircleAA(tx, ty, th * 0.5f, tc);
-    fillCircleAA(tx, ty, th * 0.22f, WHITE);
+    fillCircleAA(tx, ty, th * 1.25f, tc, 55);
+    fillCircleAA(tx, ty, th * 0.55f, tc);
+    fillCircleAA(tx, ty, th * 0.24f, WHITE);
   }
 }
 
-static void drawGraph(int x, int y, int w, int h) {
-  if (!rowVis(y, y + h)) return;
-  fillRRect(x, y, w, h, 10, C_PANEL);
+static void drawGraph(int x, int y, int w, int h, uint32_t now, bool ready) {
+  if (!rowVis(y - 2, y + h + 2)) return;
+  fillRRect(x, y, w, h, 10, rgb565(9, 15, 34), 235);
+  strokeRRect(x, y, w, h, 10, rgb565(36, 54, 96), 190);
+
+  // Subtle horizontal gridlines
+  hSpan(x + 8, x + w - 8, y + h / 3,     rgb565(45, 65, 110), 42);
+  hSpan(x + 8, x + w - 8, y + 2 * h / 3, rgb565(45, 65, 110), 42);
+
   int lo = setpointC, hi = setpointC;
   for (int i = 0; i < histCnt; i++) {
     int v = histT[(histHead - histCnt + i + HIST_N) % HIST_N];
@@ -1350,52 +1453,117 @@ static void drawGraph(int x, int y, int w, int h) {
     lo = min(lo, v); hi = max(hi, v);
   }
   lo -= 20; hi += 20;
-  const float k = (h - 8) / (float)(hi - lo);
+  const float k = (h - 10) / (float)(hi - lo);
   const int bottom = y + h - 4;
 
-  float sy = bottom - (setpointC - lo) * k;            // dashed set line
-  for (int px = x + 6; px < x + w - 6; px += 9) lineAA(px, sy, px + 4, sy, 1.4f, C_GREY, 150);
+  // Dynamic curve palette based on mode
+  uint16_t lineCol = rgb565(90, 230, 255);
+  uint16_t fillCol = rgb565(60, 185, 255);
+  if (mode == M_FAULT)      { lineCol = rgb565(255, 80, 90);  fillCol = rgb565(255, 50, 60); }
+  else if (mode == M_HEAT) {
+    if (ready)              { lineCol = rgb565(80, 255, 175); fillCol = rgb565(45, 220, 140); }
+    else if (g_outHeater > 35) { lineCol = rgb565(255, 185, 65); fillCol = rgb565(255, 110, 40); }
+  }
 
-  int x0 = x + w - 4 - histCnt * 2;                    // newest at the right
+  float sy = bottom - (setpointC - lo) * k;            // dashed set line
+  for (int px = x + 6; px < x + w - 6; px += 9) lineAA(px, sy, px + 4, sy, 1.3f, C_GREY, 140);
+
+  int x0 = x + w - 6 - histCnt * 2;                    // newest at the right
   float lx = 0, ly = 0; bool have = false;
   for (int i = 0; i < histCnt; i++) {
     int j = (histHead - histCnt + i + HIST_N) % HIST_N;
     int px = x0 + i * 2;
-    int ph = histP[j] * (h - 8) / 100;                 // heater power shading
-    for (int yy = bottom - ph; yy < bottom; yy++) hSpan(px, px + 2, yy, rgb565(255, 130, 30), 55);
+    if (px < x + 4) continue;
+    int ph = histP[j] * (h - 10) / 100;                // gradient heater power shading
+    if (ph > 0) {
+      int yTop = bottom - ph;
+      int ys = max(yTop, oy), ye = min(bottom, oy + STRIP_H);
+      for (int yy = ys; yy < ye; yy++) {
+        uint8_t pa = (uint8_t)(12 + 48 * (bottom - yy) / max(1, ph));
+        hSpan(px, px + 2, yy, rgb565(255, 125, 30), pa);
+      }
+    }
     if (histT[j] < 0) { have = false; continue; }
     float py = bottom - (histT[j] - lo) * k;
-    for (int yy = max((int)py, oy); yy < min(bottom, oy + STRIP_H); yy++) hSpan(px, px + 2, yy, rgb565(60, 190, 255), 34);
-    if (have) lineAA(lx, ly, px, py, 2.2f, rgb565(90, 230, 255));
+    int spanH = max(1, bottom - (int)py);
+    int ys = max((int)py, oy), ye = min(bottom, oy + STRIP_H);
+    for (int yy = ys; yy < ye; yy++) {                 // smooth vertical gradient under curve
+      uint8_t ga = (uint8_t)(6 + 76 * (bottom - yy) / spanH);
+      hSpan(px, px + 2, yy, fillCol, ga);
+    }
+    if (have) lineAA(lx, ly, px, py, 2.3f, lineCol);
     lx = px; ly = py; have = true;
   }
-  if (have) fillCircleAA(lx, ly, 3.0f, WHITE);
+  if (have) {                                          // pulsing live tip dot
+    float pulse = 0.5f + 0.5f * sinf(now * 0.007f);
+    fillCircleAA(lx, ly, 4.2f + 2.6f * pulse, lineCol, (uint8_t)(110 - 65 * pulse));
+    fillCircleAA(lx, ly, 2.8f, WHITE);
+  }
 
-  char b[32];
+  char b[36];
   uint32_t sec = mode == M_HEAT ? (millis() - heatStartMs) / 1000 : 0;
-  if (mode == M_HEAT) snprintf(b, sizeof b, "Power %d%%   %u:%02u", (int)g_outHeater, (unsigned)(sec / 60), (unsigned)(sec % 60));
+  if (mode == M_HEAT) snprintf(b, sizeof b, "Pwr %d%%  %u:%02u", (int)g_outHeater, (unsigned)(sec / 60), (unsigned)(sec % 60));
   else snprintf(b, sizeof b, "Power %d%%", (int)g_outHeater);
-  textL(b, x + 8, y + 16, C_GREY, &FreeSans9pt7b);
+  textL(b, x + 8, y + 15, C_GREY, &FreeSans9pt7b);
+
+  snprintf(b, sizeof b, "%d-%d", max(0, lo + 20), hi - 20);
+  textR(b, x + w - 8, y + 15, rgb565(105, 122, 160), &FreeSans9pt7b);
 }
 
 static void renderMain(const SensorSnap &s, uint32_t now) {
   char b[24];
-  fillGradient(4, 8, 20, 1, 3, 8);
-  const float CY = 76, R = 66;
-  const uint16_t track = rgb565(22, 32, 64);
-  bool adjusting = now < adjustUntil;
-
-  // ---- fan dial ----
-  arcAA(81, CY, R, 10, fanBarV, rgb565(40, 120, 255), rgb565(80, 240, 255), track);
-  drawFanLogo(81, 40, 15, fanAng, rgb565(90, 200, 255), WHITE);
-  snprintf(b, sizeof b, "%d", fanCmdPct);
-  bigValue(81, 80, b, false, WHITE);
-  textC("Fan", 81, 118, C_GREY, &FreeSans9pt7b);
-
-  // ---- temperature dial ----
   int live = s.valid ? (int)lroundf(s.real) : 0;
   float tf = s.valid ? clampf(s.real / (float)SET_MAX_C, 0, 1) : 0;
-  uint16_t merc = mix565(rgb565(70, 170, 255), rgb565(255, 60, 70), (uint8_t)(tf * 255));
+  bool ready = (mode == M_HEAT) && s.valid && (now < reachedUntil || fabsf(setpointC - s.real) <= 5.0f);
+
+  // ---- Dynamic ambient background synced to mode & temperature ----
+  if (mode == M_FAULT) {
+    uint8_t p = (uint8_t)(24 + 16 * (0.5f + 0.5f * sinf(now * 0.008f)));
+    fillGradient(p, 4, 9, 5, 1, 3);
+  } else if (mode == M_COOL) {
+    fillGradient(4, 15, 34, 1, 4, 12);
+  } else if (ready) {
+    fillGradient(4, 21, 22, 1, 5, 9);
+  } else if (mode == M_HEAT) {
+    uint8_t r0 = (uint8_t)(7 + 26 * tf);
+    uint8_t g0 = (uint8_t)(9 + 5 * tf);
+    uint8_t b0 = (uint8_t)(24 - 12 * tf);
+    fillGradient(r0, g0, b0, 2, 3, 9);
+  } else {
+    fillGradient(5, 9, 24, 1, 3, 9);
+  }
+
+  const float CY = 76 - uiSlideY * 0.7f, R = 64;
+  const uint16_t track = rgb565(20, 30, 58);
+  bool adjusting = now < adjustUntil;
+  bool focusTemp = adjusting && (now - setAdjMs < 1350);
+  bool focusFan  = adjusting && (now - fanAdjMs < 1350) && !focusTemp;
+
+  // Soft ambient OLED glow behind both dials
+  fillCircleAA(81, CY, 54, rgb565(40, 140, 255), focusFan ? 28 : 16);
+  uint16_t tempAura = (mode == M_COOL) ? rgb565(60, 180, 255)
+                    : ready            ? rgb565(50, 240, 150)
+                                       : rgb565(255, 110, 45);
+  fillCircleAA(239, CY, 56, tempAura, focusTemp ? 30 : (mode == M_HEAT ? 24 : 15));
+
+  // ---- Fan dial ----
+  if (focusFan) {
+    float p = 0.5f + 0.5f * sinf(now * 0.01f);
+    ringAA(81, CY, R + 9 + 2.0f * p, 2.0f, rgb565(80, 235, 255), (uint8_t)(110 + 70 * p));
+  }
+  arcTicks(81, CY, R + 6.0f, 18, 3, fanBarV, rgb565(40, 130, 255), rgb565(90, 245, 255), rgb565(34, 48, 84));
+  arcAA(81, CY, R, 9.5f, fanBarV, rgb565(40, 120, 255), rgb565(80, 240, 255), track);
+  drawFanLogo(81, CY - 35, 14, fanAng, rgb565(95, 210, 255), WHITE);
+  snprintf(b, sizeof b, "%d", (int)lroundf(dispFanV));
+  bigValue(81, (int)(CY + 4), b, false, focusFan ? rgb565(120, 240, 255) : WHITE);
+  textC("Fan", 81, (int)(CY + 42), C_GREY, &FreeSans9pt7b);
+
+  // ---- Temperature dial ----
+  uint16_t merc = mix565(rgb565(70, 170, 255), rgb565(255, 65, 75), (uint8_t)(tf * 255));
+  if (focusTemp) {
+    float p = 0.5f + 0.5f * sinf(now * 0.01f);
+    ringAA(239, CY, R + 9 + 2.0f * p, 2.0f, merc, (uint8_t)(115 + 75 * p));
+  }
   if (mode == M_HEAT && now < reachedUntil)
     for (int i = 0; i < 2; i++) {
       float ph = fmodf(now / 800.0f + i * 0.5f, 1.0f);
@@ -1406,32 +1574,61 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
     for (int i = 0; i < n; i++) {
       float ph = fmodf(now / 1300.0f + i * 0.618f, 1.0f);
       float x = 239 + ((i * 37) % 76 - 38) + 4.0f * sinf(ph * 8 + i);
-      fillCircleAA(x, 126 - ph * 90, 2.6f * (1.0f - ph) + 0.6f, rgb565(255, 140, 40), (uint8_t)(150 * (1.0f - ph)));
+      fillCircleAA(x, CY + 50 - ph * 90, 2.6f * (1.0f - ph) + 0.6f, rgb565(255, 145, 45), (uint8_t)(160 * (1.0f - ph)));
     }
   }
-  arcAA(239, CY, R, 10, tempBarV, rgb565(255, 200, 60), rgb565(255, 50, 80), track);
-  float sa = (135.0f + 270.0f * setpointC / SET_MAX_C) * DEG_TO_RAD;   // set marker
-  lineAA(239 + (R - 9) * cosf(sa), CY + (R - 9) * sinf(sa),
-         239 + (R + 8) * cosf(sa), CY + (R + 8) * sinf(sa), 3.0f, WHITE);
+  arcTicks(239, CY, R + 6.0f, 20, 4, tempBarV, rgb565(255, 200, 60), rgb565(255, 55, 85), rgb565(34, 48, 84));
+  arcAA(239, CY, R, 9.5f, tempBarV, rgb565(255, 200, 60), rgb565(255, 50, 80), track);
+
+  if (mode == M_HEAT && tempBarV > 0.03f) {          // comet running along the arc
+    float ph = fmodf(now / 1100.0f, 1.0f);
+    for (int i = 0; i < 6; i++) {
+      float f = ph - i * 0.035f; if (f < 0) continue;
+      float a = (135.0f + 270.0f * tempBarV * f) * DEG_TO_RAD;
+      fillCircleAA(239 + R * cosf(a), CY + R * sinf(a), 3.6f - i * 0.45f, WHITE, (uint8_t)(210 - i * 33));
+    }
+  }
+  if (mode == M_COOL)                                 // falling frost
+    for (int i = 0; i < 9; i++) {
+      float ph = fmodf(now / 1800.0f + i * 0.618f, 1.0f);
+      sparkleAA(197 + (i * 41) % 84 + 3.0f * sinf(ph * 7 + i), CY - 46 + ph * 90, 3.0f * (1.0f - ph) + 1.0f, rgb565(140, 210, 255), (uint8_t)(175 * (1.0f - ph)));
+    }
+
+  // Crisp glowing setpoint marker with dark halo
+  float sa = (135.0f + 270.0f * clampf(dispSetV / (float)SET_MAX_C, 0, 1)) * DEG_TO_RAD;
+  float mx = 239 + R * cosf(sa), my = CY + R * sinf(sa);
+  fillCircleAA(mx, my, 5.2f, 0x0000, 185);
+  fillCircleAA(mx, my, 3.3f, WHITE);
+
+  // Channel badge inside Temp dial
   snprintf(b, sizeof b, "CH%d", curCh + 1);
-  fillRRect(219, 30, 40, 21, 8, chColor(curCh));
-  textC(b, 239, 46, 0x0000, &FreeSansBold9pt7b);
-  if (ov) textC(ov == OV_BOOST ? "BOOST" : "AUTO", 160, 22, rgb565(255, 150, 40), &FreeSansBold9pt7b);
-  snprintf(b, sizeof b, "%d", (adjusting || !s.valid) ? setpointC : live);
-  bigValue(239, 80, b, true, !s.valid ? rgb565(255, 70, 70) : (adjusting ? merc : WHITE));
+  fillRRect(219, CY - 46, 40, 20, 8, chColor(curCh));
+  textC(b, 239, (int)(CY - 31), 0x0000, &FreeSansBold9pt7b);
+
+  // Center pill badge for BOOST / AUTO
+  if (ov) {
+    uint16_t oc = (ov == OV_BOOST) ? rgb565(255, 110, 45) : rgb565(180, 110, 255);
+    fillRRect(126, 6, 68, 20, 9, oc, 215);
+    textC(ov == OV_BOOST ? "BOOST" : "AUTO", 160, 20, 0x0000, &FreeSansBold9pt7b);
+  }
+
+  snprintf(b, sizeof b, "%d", (adjusting || !s.valid) ? (int)lroundf(dispSetV) : live);
+  bigValue(239, (int)(CY + 4), b, true, !s.valid ? rgb565(255, 70, 70) : (focusTemp ? merc : WHITE));
   if (s.valid) {
-    if (adjusting) tempText("NOW ", live, 239, 118, C_GREY, &FreeSans9pt7b);
-    else tempText("SET ", setpointC, 239, 118, C_GREY, &FreeSans9pt7b);
+    if (adjusting) tempText("NOW ", live, 239, (int)(CY + 42), C_GREY, &FreeSans9pt7b);
+    else tempText("SET ", setpointC, 239, (int)(CY + 42), C_GREY, &FreeSans9pt7b);
   }
 
   if (WiFi.softAPgetStationNum()) {                 // phone connected
     uint16_t wc = webRun ? rgb565(255, 160, 40) : rgb565(80, 240, 160);
-    fillCircleAA(160, 128, 2.5f, wc);
-    smileAA(160, 122, 6, -4, 1.8f, wc); smileAA(160, 118, 11, -6, 1.8f, wc);
+    fillCircleAA(160, CY + 52, 2.5f, wc);
+    smileAA(160, CY + 46, 6, -4, 1.8f, wc); smileAA(160, CY + 42, 11, -6, 1.8f, wc);
   }
-  drawGraph(6, 137, 308, 59);
 
-  // ---- status pill ----
+  int gy = (int)(137 + uiSlideY);
+  drawGraph(6, gy, 308, 59, now, ready);
+
+  // ---- Status pill ----
   const char *txt = ""; uint16_t col = rgb565(40, 230, 70); bool anim = false;
   static char stBuf[32];
   float prog = -1;
@@ -1440,12 +1637,15 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
     snprintf(stBuf, sizeof stBuf, "Auto-off in %ds", autoWarnSec); txt = stBuf;
     col = ((now / 500) & 1) ? rgb565(255, 200, 60) : WHITE;
   }
-  else if (now < chToastUntil) { snprintf(stBuf, sizeof stBuf, "Channel %d", curCh + 1); txt = stBuf; col = chColor(curCh); }
   else if (mode == M_COOL) {
     txt = "Cooling"; col = rgb565(90, 180, 255); anim = true;
     if (s.valid && coolFrom > COOL_DONE_C + 1) {
       prog = clampf((coolFrom - s.raw) / (coolFrom - COOL_DONE_C), 0, 1);
       snprintf(stBuf, sizeof stBuf, "Cooling %d%%", (int)(prog * 100)); txt = stBuf;
+    }
+    if (coolOkSince && postSec) {
+      int left = (int)((2000 + postSec * 1000 - (int32_t)(now - coolOkSince)) / 1000);
+      snprintf(stBuf, sizeof stBuf, "After-run %ds", max(left, 0)); txt = stBuf; prog = 1;
     }
   }
   else if (mode == M_SLEEP) { txt = "Standby"; col = rgb565(170, 150, 255); }
@@ -1466,10 +1666,11 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
     snprintf(stBuf, sizeof stBuf, "Boost %ds", (int)(left / 1000)); txt = stBuf; col = rgb565(255, 100, 60); anim = true;
   }
   else if (s.real > setpointC + 5) { txt = "Cooling down"; col = rgb565(90, 180, 255); anim = true; }
-  else if (now < reachedUntil || fabsf(setpointC - s.real) <= 5.0f) {
+  else if (ready) {
     if (now < reachedUntil && lastReachS) { snprintf(stBuf, sizeof stBuf, "Ready in %us", (unsigned)lastReachS); txt = stBuf; }
     else txt = "Hot Air Ready";
-    anim = true; }
+    anim = true;
+  }
   else if (peakActive) { txt = "Peak Power"; col = rgb565(255, 130, 30); anim = true; }
   else {
     col = rgb565(255, 160, 40); anim = true;
@@ -1477,15 +1678,33 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
     snprintf(stBuf, sizeof stBuf, "Heating %d%%", (int)(prog * 100)); txt = stBuf;
   }
 
-  uint8_t glow = anim ? (uint8_t)(70 + 60 * (1.0f + sinf(now * 0.005f))) : 80;   // breathing edge
-  fillRRect(6, 201, 308, 36, 14, col, glow);
-  fillRRect(8, 203, 304, 32, 12, C_PANEL);
-  if (prog > 0.02f) fillRRect(8, 203, 304 * prog, 32, 12, col, 70);
+  int py = (int)(201 + uiSlideY);
+  uint8_t glow = anim ? (uint8_t)(75 + 65 * (1.0f + sinf(now * 0.005f))) : 85;
+  fillRRect(6, py, 308, 36, 14, col, glow);
+  fillRRect(8, py + 2, 304, 32, 12, rgb565(9, 15, 34));
+  if (prog > 0.02f) {
+    float pw = 304.0f * prog;
+    fillRRect(8, py + 2, pw, 32, 12, col, 72);
+    if (pw > 14 && pw < 296) lineAA(8 + pw, py + 6, 8 + pw, py + 30, 2.0f, WHITE, 120);
+  }
+  strokeRRect(8, py + 2, 304, 32, 12, col, 110);
   int tw = textW(txt, &FreeSansBold12pt7b);
   bool icon = tw < 220;
   int total = tw + (icon ? 36 : 0), x0 = 160 - total / 2;
-  if (icon) drawWaves(x0, 205, col, anim, now);
-  textL(txt, x0 + (icon ? 36 : 0), 227, col, &FreeSansBold12pt7b);
+  if (icon) drawWaves(x0, py + 4, col, anim, now);
+  textL(txt, x0 + (icon ? 36 : 0), py + 26, col, &FreeSansBold12pt7b);
+
+  // ---- Floating top-center Channel Toast (keeps bottom status visible) ----
+  if (now < chToastUntil) {
+    float rem = (chToastUntil - now) / 1500.0f;
+    float k = rem > 0.85f ? (1.0f - rem) / 0.15f : (rem < 0.2f ? rem / 0.2f : 1.0f);
+    float ty = -24.0f + 29.0f * clampf(k, 0, 1);
+    uint16_t cc = chColor(curCh);
+    fillRRect(78, ty, 164, 24, 11, rgb565(10, 16, 36), 235);
+    strokeRRect(78, ty, 164, 24, 11, cc, 230);
+    snprintf(b, sizeof b, "CH%d  %dC  %d%%", curCh + 1, setpointC, fanCmdPct);
+    textC(b, 160, (int)(ty + 17), cc, &FreeSansBold9pt7b);
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -1494,14 +1713,14 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
 static int  calSel = 0, calFanRow = 0, calPoint = 0, resetArm = 0;
 enum { M_OFS, M_FMIN, M_CAL, M_CFAN, M_CPT, M_CVAL, M_KP, M_KI, M_KD, M_BRAKE, M_MAXN, M_MAXP, M_HMODE,
        M_ZC, M_SOFT, M_COOLT, M_AOFF, M_REED, M_INVT, M_INVF, M_BUZ, M_EYE, M_FX, M_DINV, M_DBGR, M_FLIP,
-       M_RESET, CAL_ITEMS };
+       M_POST, M_LOCK, M_RESET, CAL_ITEMS };
 #define CAL_ROWS 7
 
 static const char *menuLabel[CAL_ITEMS] = {
   "Offset", "Fan min", "Airflow cal", "Cal: fan row", "Cal: sensor", "Cal: real temp",
   "PID Kp", "PID Ki", "PID Kd", "Brake time", "Max heat", "Max boost", "Heater mode",
   "ZC adjust", "Soft start", "Cool done at", "Auto-off", "Reed switch", "Temp knob", "Fan knob",
-  "Buzzer", "Eye color", "FX color", "Invert screen", "Red/Blue swap", "Screen flip", "Factory reset"};
+  "Buzzer", "Eye color", "FX color", "Invert screen", "Red/Blue swap", "Screen flip", "After-run", "Lock presets", "Factory reset"};
 
 static void menuValue(int i, char *v, size_t n) {
   switch (i) {
@@ -1531,6 +1750,8 @@ static void menuValue(int i, char *v, size_t n) {
     case M_DINV:  snprintf(v, n, "%s", dispInv ? "ON" : "OFF"); break;
     case M_DBGR:  snprintf(v, n, "%s", dispBgr ? "ON" : "OFF"); break;
     case M_FLIP:  snprintf(v, n, "%d", dispFlip); break;
+    case M_POST:  snprintf(v, n, "%d s", postSec); break;
+    case M_LOCK:  snprintf(v, n, "%s", chLock ? "ON" : "OFF"); break;
     default:      snprintf(v, n, "turn %d/5", resetArm); break;
   }
 }
@@ -1564,6 +1785,8 @@ static void menuAdjust(int i, int d) {
     case M_DINV:  dispInv = d > 0; applyPanelCfg(); break;
     case M_DBGR:  dispBgr = d > 0; applyPanelCfg(); break;
     case M_FLIP:  dispFlip = clampi(dispFlip + dir, 0, 3); applyPanelCfg(); break;
+    case M_POST:  postSec = clampi(postSec + dir * 5, 0, 120); break;
+    case M_LOCK:  chLock = d > 0; break;
     case M_RESET:
       resetArm = clampi(resetArm + dir, 0, 5);
       if (resetArm >= 5) { prefs.clear(); delay(200); ESP.restart(); }
@@ -1572,27 +1795,55 @@ static void menuAdjust(int i, int d) {
 }
 
 static void renderSettings(const SensorSnap &s) {
-  fillGradient(6, 8, 18, 2, 3, 8);
+  fillGradient(6, 10, 24, 2, 3, 9);
   char t[24]; snprintf(t, sizeof t, "SERVICE  %d/%d", calSel + 1, CAL_ITEMS);
   textC(t, 160, 24, rgb565(255, 210, 60), &FreeSansBold12pt7b);
-  lineAA(12, 32, 308, 32, 1.4f, 0x39E7);
+  lineAA(12, 32, 308, 32, 1.4f, rgb565(45, 62, 110));
 
   int first = clampi(calSel - CAL_ROWS / 2, 0, CAL_ITEMS - CAL_ROWS);
+  // Gliding selection pill with category color accent
+  uint16_t acc = (calSel == M_RESET) ? rgb565(255, 70, 80)
+               : (calSel >= M_EYE && calSel <= M_FLIP) ? rgb565(175, 120, 255)
+               : (calSel >= M_KP && calSel <= M_SOFT)  ? rgb565(255, 165, 50)
+                                                       : rgb565(80, 210, 255);
+  float sy = 38.0f + menuSelY * 22.0f;
+  fillRRect(8, sy, 298, 20, 7, rgb565(32, 46, 92), 230);
+  strokeRRect(8, sy, 298, 20, 7, acc, 165);
+  fillRRect(10, sy + 3, 3.5f, 14, 2, acc);
+
   for (int r = 0; r < CAL_ROWS; r++) {
     int i = first + r, y = 38 + r * 22;
     if (!rowVis(y - 2, y + 22)) continue;
     bool sel = (i == calSel);
     char val[16]; menuValue(i, val, sizeof val);
-    uint16_t vc = sel ? rgb565(255, 210, 60) : rgb565(200, 205, 225);
-    if (sel) fillRRect(8, y, 304, 20, 7, rgb565(40, 56, 110));
-    textL(menuLabel[i], 18, y + 15, sel ? WHITE : rgb565(170, 175, 200), &FreeSansBold9pt7b);
+    uint16_t vc = sel ? rgb565(255, 220, 90) : rgb565(195, 205, 225);
+    textL(menuLabel[i], 20, y + 15, sel ? WHITE : rgb565(165, 175, 200), &FreeSansBold9pt7b);
+
+    bool isBool = (i == M_CAL || i == M_REED || i == M_INVT || i == M_INVF ||
+                   i == M_BUZ || i == M_DINV || i == M_DBGR || i == M_LOCK);
     if (i == M_EYE || i == M_FX) {
-      fillRRect(266, y + 4, 30, 12, 5, PAL[i == M_EYE ? eyeColIdx : fxColIdx]);
-      textR(val, 258, y + 15, vc, &FreeSansBold9pt7b);
-    } else textR(val, 300, y + 15, vc, &FreeSansBold9pt7b);
+      fillRRect(262, y + 4, 30, 12, 5, PAL[i == M_EYE ? eyeColIdx : fxColIdx]);
+      strokeRRect(262, y + 4, 30, 12, 5, WHITE, 120);
+      textR(val, 254, y + 15, vc, &FreeSansBold9pt7b);
+    } else if (isBool) {
+      bool on = (i == M_CAL) ? g_calOn : (i == M_REED) ? reedAuto : (i == M_INVT) ? encInvT
+              : (i == M_INVF) ? encInvF : (i == M_BUZ) ? !buzzMute : (i == M_DINV) ? (dispInv != 0)
+              : (i == M_DBGR) ? (dispBgr != 0) : chLock;
+      fillRRect(264, y + 3, 30, 14, 7, on ? rgb565(55, 210, 130) : rgb565(45, 52, 78));
+      fillCircleAA(on ? 287 : 271, y + 10, 5.2f, WHITE);
+    } else {
+      textR(val, 294, y + 15, vc, &FreeSansBold9pt7b);
+    }
   }
+
+  // Slim scrollbar on the right edge
+  fillRRect(311, 38, 3.5f, 152, 2, rgb565(26, 36, 66));
+  float thumbH = max(18.0f, 152.0f * CAL_ROWS / CAL_ITEMS);
+  float thumbY = 38.0f + (152.0f - thumbH) * calSel / max(1, CAL_ITEMS - 1);
+  fillRRect(311, thumbY, 3.5f, thumbH, 2, acc);
+
   char hint[48]; snprintf(hint, sizeof hint, "FAN: select  TEMP: change  |  %luh", (unsigned long)(runMin / 60));
-  textC(hint, 160, 208, rgb565(120, 125, 150), &FreeSans9pt7b);
+  textC(hint, 160, 208, rgb565(120, 130, 160), &FreeSans9pt7b);
   char f[48];
   snprintf(f, sizeof f, "Sen %d  Real %d  ZC %s  %d%%", s.valid ? (int)s.sensor : 0, s.valid ? (int)s.real : 0,
            micros() - phLastZcUs < 100000 ? "OK" : "--",
@@ -1758,20 +2009,29 @@ static void drawEyeP(float cx, float cy, float u, float hm) {
   const EyeP &p = eyes.cur;
   const uint32_t t = millis() - eyes.moodMs;
   const float open = 1.0f - eyes.blink * 0.9f;
+
+  // Mood-adaptive subtle eye color tint
+  uint16_t curEyeC = eyeC;
+  if (eyes.shown == MOOD_ANGRY)     curEyeC = mix565(eyeC, rgb565(255, 70, 50), 170);
+  else if (eyes.shown == MOOD_SAD)  curEyeC = mix565(eyeC, rgb565(90, 185, 255), 140);
+  else if (eyes.shown == MOOD_CUTE) curEyeC = mix565(eyeC, rgb565(255, 160, 210), 100);
+
   if (eyes.shown == MOOD_LOVE) {
     float beat = 1.0f + 0.12f * fabsf(sinf(t * 0.007f));
+    fillCircleAA(cx, cy, 42.0f * beat * open, rgb565(255, 60, 120), 26);
     heartAA(cx, cy, 30.0f * beat * open, rgb565(255, 70, 130));
     return;
   }
   if (eyes.shown == MOOD_STAR) {
     float a = (42.0f + 5.0f * sinf(t * 0.008f + u)) * open;
+    fillCircleAA(cx, cy, a * 0.9f, rgb565(255, 220, 70), 22);
     int ys = max((int)(cy - a), oy), ye = min((int)(cy + a) + 1, oy + STRIP_H);
     for (int y = ys; y < ye; y++) {
       float q = 1.0f - sqrtf(min(1.0f, fabsf(y + 0.5f - cy) / max(a, 1.0f)));
       float hw = a * q * q + 1.0f;
       spanAA(cx - hw, cx + hw, y, rgb565(255, 225, 80));
     }
-    fillCircleAA(cx, cy, a * 0.22f, rgb565(255, 225, 80));
+    fillCircleAA(cx, cy, a * 0.22f, WHITE);
     return;
   }
   if (eyes.shown == MOOD_DIZZY) {
@@ -1779,7 +2039,7 @@ static void drawEyeP(float cx, float cy, float u, float hm) {
     for (int i = 1; i <= 40; i++) {
       float r = i * 0.95f * open, a = i * 0.42f - spin;
       float x = cx + r * cosf(a), y = cy + r * sinf(a);
-      lineAA(px, py, x, y, 4.0f, eyeC);
+      lineAA(px, py, x, y, 4.0f, curEyeC);
       px = x; py = y;
     }
     return;
@@ -1794,20 +2054,22 @@ static void drawEyeP(float cx, float cy, float u, float hm) {
     if (g > -28 && g < 18) lineAA(cx + g + 10, y + 9, cx + g - 6, y + 43, 6.0f, WHITE, 110);
     return;
   }
+
   float winkK = 1.0f;
   if (eyes.shown == MOOD_WINK && u < 0 && t > 250 && t < 900) winkK = 0.08f;
-  float w = p.w * LS * (1.0f + eyes.blink * 0.06f);
+  float w = p.w * LS * (1.0f + eyes.blink * 0.08f);
   float effH = max(5.0f, p.h * LS * hm * winkK * (1.0f - eyes.blink * 0.93f));
   float r = min(p.r * LS, min(effH * 0.5f, w * 0.5f));
   float top = cy - effH * 0.5f, bottom = top + effH, left = cx - w * 0.5f;
-  if (!rowVis((int)top - 12, (int)bottom + 12)) return;
+  if (!rowVis((int)top - 22, (int)bottom + 22)) return;
 
-  // soft glow, only for plain (un-lidded) eye shapes
+  // Soft ambient light aura behind ALL eye moods
+  fillCircleAA(cx, cy, max(w, effH) * 0.68f, curEyeC, 16);
   float gk = clampf(1.0f - p.happy * 2 - p.lidFlat * 3 - fabsf(p.lidSlope) * 3, 0, 1);
   if (gk > 0.01f)
     for (int i = 3; i >= 1; i--) {
-      float g = i * 3.5f;
-      fillRRect(left - g, top - g, w + 2 * g, effH + 2 * g, r + g, eyeC, (uint8_t)(16 * gk));
+      float g = i * 3.8f;
+      fillRRect(left - g, top - g, w + 2 * g, effH + 2 * g, r + g, curEyeC, (uint8_t)(18 * gk));
     }
 
   float B = effH * p.lidSlope * u / (w * 0.5f);
@@ -1835,7 +2097,7 @@ static void drawEyeP(float cx, float cy, float u, float hm) {
     if (p.lidBot > 0.001f && yc > bottom - effH * p.lidBot) continue;
 
     uint8_t a = (uint8_t)(255.0f * vc);
-    uint16_t rc = mix565(eyeC, 0, (uint8_t)(90 * clampf((yc - top) / effH, 0, 1)));   // shading
+    uint16_t rc = mix565(curEyeC, 0, (uint8_t)(85 * clampf((yc - top) / effH, 0, 1)));   // smooth shading
     if (p.happy > 0.01f) {
       float dy = yc - ccy;
       if (fabsf(dy) < R) {
@@ -1848,11 +2110,11 @@ static void drawEyeP(float cx, float cy, float u, float hm) {
     spanAA(x0, x1, y, rc, a);
   }
   if (p.lidFlat < 0.05f && p.happy < 0.2f && effH > 44 && eyes.blink < 0.3f) {
-    float gr = effH > 80 ? 6.0f : 4.0f;
-    uint16_t gc = (eyeC == WHITE) ? rgb565(170, 205, 255) : WHITE;
+    float gr = effH > 80 ? 6.2f : 4.2f;
+    uint16_t gc = (curEyeC == WHITE) ? rgb565(175, 210, 255) : WHITE;
     float gx = eyes.lookX * 6.0f, gy = eyes.lookY * 4.0f;
     fillCircleAA(cx + w * 0.16f + gx, top + effH * 0.30f + gy, gr, gc);
-    fillCircleAA(cx - w * 0.14f, bottom - effH * 0.22f, gr * 0.45f, gc, 170);
+    fillCircleAA(cx - w * 0.14f, bottom - effH * 0.22f, gr * 0.45f, gc, 180);
   }
 }
 
@@ -2095,17 +2357,28 @@ static void renderSleep(uint32_t now) {
   float cy = eyes.gCy * LS, hm = eyes.gHm;
   static const int16_t st[8][2] = {{14,18},{70,8},{128,22},{196,10},{306,14},{10,128},{308,132},{20,222}};
   for (int i = 0; i < 8; i++)
-    fillCircleAA(st[i][0], st[i][1], 1.4f, WHITE, (uint8_t)(50 + 60 * (1.0f + sinf(now * 0.0021f + i * 2.3f))));
+    fillCircleAA(st[i][0], st[i][1], 1.4f, WHITE, (uint8_t)(45 + 65 * (1.0f + sinf(now * 0.0021f + i * 2.3f))));
   float sh = (now % 11000) / 700.0f;
   if (sh < 1.0f) lineAA(40 + sh * 220, 4 + sh * 34, 62 + sh * 220, 7.4f + sh * 34, 2.0f, WHITE, (uint8_t)(200 * (1.0f - sh)));
+
   drawEyeP((80 - 30) * LS + eyes.gLook * LS, cy, +1.0f, hm);
   drawEyeP((80 + 30) * LS + eyes.gLook * LS, cy, -1.0f, 2.0f - hm);
-  drawMouth(eyes.mood, now);
-  drawDecor(eyes.mood, now);
+  // Synced with eyes.shown so mouth & decor switch cleanly inside the blink!
+  drawMouth(eyes.shown, now);
+  drawDecor(eyes.shown, now);
+
+  // Sleek standby info pill with thermal status dot
   SensorSnap s = getSensor();
+  int rawT = s.valid ? (int)lroundf(s.raw) : 0;
+  uint16_t dotCol = !s.valid ? rgb565(255, 70, 70)
+                  : rawT > 55 ? rgb565(255, 130, 45)
+                              : rgb565(75, 210, 255);
+  fillRRect(54, 216, 212, 22, 11, rgb565(12, 16, 30), 220);
+  strokeRRect(54, 216, 212, 22, 11, rgb565(34, 46, 78), 160);
+  fillCircleAA(67, 227, 3.6f, dotCol);
   char b[40];
-  snprintf(b, sizeof b, "CH%d   %dC  |  now %dC", curCh + 1, setpointC, s.valid ? (int)lroundf(s.raw) : 0);
-  textC(b, 160, 234, rgb565(90, 100, 135), &FreeSans9pt7b);
+  snprintf(b, sizeof b, "CH%d  %dC  |  now %dC", curCh + 1, setpointC, rawT);
+  textC(b, 166, 232, rgb565(130, 145, 185), &FreeSans9pt7b);
 }
 
 // ---------------------------------------------------------------------
@@ -2118,6 +2391,13 @@ static void uiFrame(uint32_t now) {
   float dt = clampf((now - lastFrameMs) / 1000.0f, 0.001f, 0.1f);
   lastFrameMs = now;
   SensorSnap s = getSensor();
+
+  // Detect which knob changed (zero edits needed in handleEncoders!)
+  static int lastTrackedSet = -1, lastTrackedFan = -1;
+  if (lastTrackedSet < 0) { lastTrackedSet = setpointC; dispSetV = setpointC; }
+  if (lastTrackedFan < 0) { lastTrackedFan = fanCmdPct; dispFanV = fanCmdPct; }
+  if (setpointC != lastTrackedSet) { lastTrackedSet = setpointC; setAdjMs = now; }
+  if (fanCmdPct != lastTrackedFan) { lastTrackedFan = fanCmdPct; fanAdjMs = now; }
 
   static float dispT = NAN; static uint32_t dispSeq = 0;
   if (s.valid) {
@@ -2135,10 +2415,14 @@ static void uiFrame(uint32_t now) {
     if (now < adjustUntil || now < chToastUntil) eyesMode = false;
     scn = eyesMode ? SC_SLEEP : SC_MAIN;
   }
+
   static int lastScn = -1; static uint32_t sceneMs = 0;
   if (scn != lastScn) { lastScn = scn; sceneMs = now; }
   uint32_t el = now - sceneMs;
-  uint8_t fadeA = el >= 220 ? 255 : (uint8_t)(el * 255 / 220);
+  float sp = clampf(el / 260.0f, 0.0f, 1.0f);
+  float ease = 1.0f - (1.0f - sp) * (1.0f - sp) * (1.0f - sp);   // cubic ease-out
+  uint8_t fadeA = (uint8_t)(ease * 255.0f);
+  uiSlideY = (1.0f - ease) * 14.0f;                              // subtle slide-in
 
   if (scn == SC_SLEEP && now - lastActivityMs > 300000UL && (int32_t)(petUntil - now) <= 0 && fadeA > 90) fadeA = 90;
 
@@ -2148,6 +2432,11 @@ static void uiFrame(uint32_t now) {
   fanBarV  = uiSmooth(fanBarV,  fanCmdPct / 100.0f, fanBarVel, 0.10f, dt);
   float tgtBar = sd.valid ? clampf(sd.real / (float)SET_MAX_C, 0, 1) : 0;
   tempBarV = uiSmooth(tempBarV, tgtBar, tempBarVel, 0.12f, dt);
+  dispSetV = uiSmooth(dispSetV, (float)setpointC, dispSetVel, 0.07f, dt);
+  dispFanV = uiSmooth(dispFanV, (float)fanCmdPct, dispFanVel, 0.07f, dt);
+
+  int firstRow = clampi(calSel - CAL_ROWS / 2, 0, CAL_ITEMS - CAL_ROWS);
+  menuSelY = uiSmooth(menuSelY, (float)(calSel - firstRow), menuSelVel, 0.06f, dt);
 
   tft.startWrite();
   for (int y0 = 0, i = 0, buf = 0; y0 < SCR_H; y0 += STRIP_H, i++) {
@@ -2157,11 +2446,16 @@ static void uiFrame(uint32_t now) {
       case SC_SLEEP: renderSleep(now);  break;
       default:       renderMain(sd, now); break;
     }
-    // hold-to-toggle progress ring
-    if (touchStable && !touchFired && now - touchDownMs > 150) {
-      float hp = (now - touchDownMs) / (float)HOLD_MS;
-      fillCircleAA(160, 120, 50, 0x0000, 215);
-      arcAA(160, 120, 36, 8, hp, rgb565(40, 120, 255), rgb565(80, 255, 160), rgb565(30, 40, 70));
+    // Eased hold-to-toggle progress ring
+    if (touchStable && !touchFired && now - touchDownMs > 140) {
+      float hp = clampf((now - touchDownMs) / (float)HOLD_MS, 0, 1);
+      float pop = clampf((now - touchDownMs - 140) / 140.0f, 0, 1);
+      float sc = 0.65f + 0.35f * (1.0f - (1.0f - pop) * (1.0f - pop));
+      uint16_t hc0 = (mode == M_HEAT) ? rgb565(255, 160, 40) : rgb565(40, 130, 255);
+      uint16_t hc1 = (mode == M_HEAT) ? rgb565(255, 60, 80)  : rgb565(80, 255, 165);
+      fillCircleAA(160, 120, 52.0f * sc, rgb565(5, 8, 18), (uint8_t)(220 * pop));
+      strokeRRect(160 - 52.0f * sc, 120 - 52.0f * sc, 104.0f * sc, 104.0f * sc, 52.0f * sc, hc1, (uint8_t)(90 * pop));
+      arcAA(160, 120, 36.0f * sc, 8.0f * sc, hp, hc0, hc1, rgb565(28, 38, 68));
       textC(mode == M_HEAT ? "OFF" : "ON", 160, 127, WHITE, &FreeSansBold12pt7b);
     }
     if (fadeA < 255) { uint16_t *p = fb; for (int k = 0; k < SCR_W * STRIP_H; k++, p++) *p = mix565(0, *p, fadeA); }
@@ -2179,20 +2473,35 @@ static void uiFrame(uint32_t now) {
 }
 
 // ---------------------------------------------------------------------
-//  Boot animation
+//  Boot animation (staggered reveal + smooth fade-out)
 // ---------------------------------------------------------------------
 static void bootSplash() {
   uint32_t t0 = millis(), el;
+  const uint32_t DUR = 1550;
   tft.startWrite();
-  while ((el = millis() - t0) < 1400) {
-    float p = el / 1400.0f, e = 1.0f - (1.0f - p) * (1.0f - p) * (1.0f - p);   // ease-out
+  while ((el = millis() - t0) < DUR) {
+    float p = clampf(el / 1100.0f, 0, 1);
+    float e = 1.0f - (1.0f - p) * (1.0f - p) * (1.0f - p);
+    float tp = clampf((el - 350.0f) / 480.0f, 0, 1);
+    float te = 1.0f - (1.0f - tp) * (1.0f - tp);
+    uint8_t fadeOut = el > 1250 ? (uint8_t)(255.0f * (DUR - el) / 300.0f) : 255;
+
     for (int y0 = 0, buf = 0; y0 < SCR_H; y0 += STRIP_H) {
       cv = cvs[buf]; fb = cv->getBuffer(); oy = y0;
-      fillGradient(4, 8, 20, 1, 3, 8);
-      arcAA(160, 100, 62, 9, e, rgb565(40, 120, 255), rgb565(255, 80, 120), rgb565(22, 32, 64));
-      drawFanLogo(160, 100, 38, e * 12.0f, rgb565(90, 200, 255), WHITE);
-      textC("SMD BLOWER", 160, 200, WHITE, &FreeSansBold12pt7b);
-      textC("v9.0", 160, 226, C_GREY, &FreeSans9pt7b);
+      fillGradient(5, 10, 26, 1, 3, 9);
+      fillCircleAA(160, 96, 68, rgb565(50, 130, 255), (uint8_t)(26 * e));
+      arcTicks(160, 96, 67, 24, 4, e, rgb565(40, 130, 255), rgb565(255, 80, 120), rgb565(26, 38, 70));
+      arcAA(160, 96, 60, 9, e, rgb565(40, 120, 255), rgb565(255, 80, 120), rgb565(20, 30, 60));
+      drawFanLogo(160, 96, 36 * (0.4f + 0.6f * e), e * 13.5f, rgb565(95, 210, 255), WHITE);
+      if (te > 0.02f) {
+        int ty = (int)(206 - 10 * te);
+        uint16_t tc = mix565(rgb565(2, 4, 12), WHITE, (uint8_t)(255 * te));
+        textC("SMD BLOWER", 160, ty, tc, &FreeSansBold12pt7b);
+        float lw = 52.0f * te;
+        lineAA(160 - lw, ty + 6, 160 + lw, ty + 6, 2.0f, rgb565(80, 210, 255), (uint8_t)(200 * te));
+        textC("v10.0", 160, ty + 25, mix565(rgb565(2, 4, 12), C_GREY, (uint8_t)(255 * te)), &FreeSans9pt7b);
+      }
+      if (fadeOut < 255) { uint16_t *px = fb; for (int k = 0; k < SCR_W * STRIP_H; k++, px++) *px = mix565(0, *px, fadeOut); }
       if (dmaOk) { tft.dmaWait(); tft.pushImageDMA(0, y0, SCR_W, STRIP_H, fb); buf ^= 1; }
       else tft.pushImage(0, y0, SCR_W, STRIP_H, fb);
     }
@@ -2344,96 +2653,47 @@ static void serialStatus(uint32_t now) {
 #define WIFI_PASS "blower1234"        // change this, minimum 8 characters
 static WebServer web(80);
 
-static const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>SMD Blower</title><style>
-*{box-sizing:border-box}body{margin:0 auto;max-width:460px;padding:14px;color:#fff;font-family:system-ui,sans-serif;background:radial-gradient(circle at 50% 0,#17245a,#04081a 60%) fixed #04081a}
-.c{background:#ffffff0d;border:1px solid #ffffff1a;border-radius:22px;padding:14px;margin:12px 0}
-.s{color:#96a5c8;font-size:13px}.r{display:flex;gap:8px;align-items:center}
-button{flex:1;border:0;border-radius:14px;padding:14px 6px;background:#ffffff17;color:#fff;font-size:15px;font-weight:700;transition:.2s}
-button:active{transform:scale(.94)}button.on{background:linear-gradient(135deg,#ff9d2e,#ff3d6e);box-shadow:0 0 18px #ff5a4a88}
-#go{padding:18px;font-size:19px;width:100%;background:linear-gradient(135deg,#21c98b,#2779ff)}#go.on{background:linear-gradient(135deg,#ff3d6e,#c81e3c)}
-svg{display:block;margin:auto;width:270px}#arc{transition:stroke-dashoffset .9s;filter:drop-shadow(0 0 6px #ff7a3a)}
-.hot #arc{animation:p 1.4s infinite alternate}@keyframes p{to{filter:drop-shadow(0 0 16px #ff3d6e)}}
-text{fill:#fff;text-anchor:middle;font-weight:800}input[type=range]{width:100%;accent-color:#ff8a3a;height:34px}
-input[type=number]{width:100%;background:#0006;color:#fff;border:1px solid #fff3;border-radius:10px;padding:9px}
-canvas{width:100%;display:block}.g{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
-</style></head><body>
-<svg viewBox="0 0 200 180"><defs><linearGradient id="q"><stop stop-color="#38a8ff"/><stop offset=".5" stop-color="#ffc23c"/><stop offset="1" stop-color="#ff3250"/></linearGradient></defs>
-<path d="M43 157A80 80 0 1 1 157 157" fill="none" stroke="#1b2752" stroke-width="13" stroke-linecap="round"/>
-<path id="arc" d="M43 157A80 80 0 1 1 157 157" fill="none" stroke="url(#q)" stroke-width="13" stroke-linecap="round" stroke-dasharray="377" stroke-dashoffset="377"/>
-<text id="t" x="100" y="112" font-size="50">--</text><text id="st" x="100" y="138" font-size="13">Connecting</text></svg>
-<button id="go">HOLD TO START</button>
-<div class="c"><div class="r" id="ch"></div>
-<p class="r">Temp <b id="sv"></b></p><input type="range" id="set" min="100" max="500" step="5">
-<p class="r">Fan <b id="fv"></b></p><input type="range" id="fan" min="10" max="100" step="5">
-<div class="r"><button id="boost">BOOST</button><button id="prof">AUTO</button><button id="quick">QUICK</button></div></div>
-<div class="c"><canvas id="g" width="600" height="300"></canvas><div class="s">Blue: temperature, dashed: set, orange: power</div></div>
-<div class="c s" id="x"></div>
-<details class="c"><summary>Settings</summary><div class="g" id="cfg"></div><p class="r"><button id="mute">Buzzer</button><button id="ack">Clear fault</button></p></details>
-<script>
-const $=i=>document.getElementById(i),h=[];let d={},busy={},hold;
-const send=(a,v=0)=>fetch('/cmd?a='+a+'&v='+v,{method:'POST'}).catch(()=>{});
-for(let i=0;i<4;i++){const b=document.createElement('button');b.onclick=()=>send('ch',i);$('ch').append(b)}
-for(const id of['set','fan']){const e=$(id);e.oninput=()=>{busy[id]=1;$(id=='set'?'sv':'fv').textContent=e.value};
- e.onchange=async()=>{await send(id,e.value);setTimeout(()=>busy[id]=0,800)}}
-const K={aoff:'Auto-off min',brake:'Brake s',fmin:'Fan min %',ofs:'Offset C',maxp:'Max boost %',kp:'Kp',ki:'Ki',kd:'Kd'};
-for(const k in K){const l=document.createElement('label');l.className='s';l.textContent=K[k];const n=document.createElement('input');n.type='number';n.step='any';n.id=k;n.onchange=()=>send(k,n.value);l.append(n);$('cfg').append(l)}
-$('boost').onclick=()=>send('boost');$('prof').onclick=()=>send('prof');$('ack').onclick=()=>send('ack');
-$('quick').onclick=()=>send('quick',d.quick?0:1);$('mute').onclick=()=>send('mute',d.mute?0:1);
-const go=$('go');
-go.onpointerdown=()=>{if(d.run){send('off');return}go.textContent='KEEP HOLDING...';hold=setTimeout(()=>{hold=0;send('on')},1000)};
-go.onpointerup=go.onpointerleave=go.onpointercancel=()=>clearTimeout(hold);go.oncontextmenu=e=>e.preventDefault();go.style.userSelect='none';go.style.touchAction='none';
-function draw(){const g=$('g').getContext('2d');g.clearRect(0,0,600,300);g.font='18px sans-serif';
- const top=Math.ceil((Math.max(200,...h.map(v=>Math.max(v.temp,v.set)))+30)/100)*100,Y=v=>290-v/top*270,X=i=>600-(h.length-1-i)*5;
- g.strokeStyle='#ffffff18';g.fillStyle='#96a5c8';g.lineWidth=1;g.setLineDash([]);
- for(let v=0;v<=top;v+=100){g.beginPath();g.moveTo(0,Y(v));g.lineTo(600,Y(v));g.stroke();g.fillText(v,4,Y(v)-4)}
- const line=(f,c,w,fill)=>{g.beginPath();h.forEach((v,i)=>g.lineTo(X(i),f(v)));g.strokeStyle=c;g.lineWidth=w;g.stroke();
-  if(fill){g.lineTo(600,290);g.lineTo(X(0),290);g.fillStyle=fill;g.fill()}};
- line(v=>290-v.heat*.9,'#ff9d2e',2,'#ff9d2e30');
- const gr=g.createLinearGradient(0,0,0,290);gr.addColorStop(0,'#5ae6ff66');gr.addColorStop(1,'#5ae6ff00');
- line(v=>Y(Math.max(v.temp,0)),'#5ae6ff',4,gr);g.setLineDash([9,8]);line(v=>Y(v.set),'#fff9',2)}
-async function tick(){
- try{d=await(await fetch('/data',{signal:AbortSignal.timeout(3000)})).json();
-  $('t').textContent=d.temp<0?'ERR':d.temp+'\u00B0';$('st').textContent=d.fault||d.mode;
-  $('arc').style.strokeDashoffset=377*(1-Math.max(0,Math.min(d.temp/500,1)));
-  document.body.className=d.run?'hot':'';go.className=d.run?'on':'';if(!hold)go.textContent=d.run?'STOP':'HOLD TO START';
-  if(!busy.set){$('set').value=d.set;$('sv').textContent=d.set+'\u00B0C'}
-  if(!busy.fan){$('fan').value=d.fan;$('fv').textContent=d.fan+'%'}
-  [...$('ch').children].forEach((b,i)=>{b.textContent='CH'+(i+1)+' '+d.chs[i]+'\u00B0';b.className=i==d.ch?'on':''});
-  $('boost').className=d.ov==1?'on':'';$('prof').className=d.ov==2?'on':'';$('quick').className=d.quick?'on':'';
-  $('mute').textContent=d.mute?'Buzzer off':'Buzzer on';
-  for(const k in K)if(document.activeElement!=$(k))$(k).value=d[k];
-  $('x').textContent=`Heater ${d.heat}% | ${Math.floor(d.sec/60)}m ${d.sec%60}s | Ready in ${d.reach||'-'} s | Sensor ${d.raw}\u00B0 | ZC ${d.zc}/s${d.half?' (half-wave fix on)':''} | Total ${d.hours} h`;
-  h.push(d);if(h.length>121)h.shift();draw();
- }catch(e){$('st').textContent='No connection'}
- setTimeout(tick,1000)}
-tick();
-</script></body></html>)HTML";
+#include "smd_blower_ui.h"   // phone page (gzipped)
 
 static void webData() {
   SensorSnap s = getSensor();
   webPollMs = millis();
   static const char *mn[] = {"Standby", "Heating", "Cooling", "FAULT"};
-  char j[560];
+  char j[640];
   snprintf(j, sizeof j,
     "{\"temp\":%d,\"raw\":%d,\"set\":%d,\"ch\":%d,\"chs\":[%d,%d,%d,%d],\"fan\":%d,\"heat\":%d,\"mode\":\"%s\",\"fault\":\"%s\","
     "\"run\":%d,\"ov\":%d,\"quick\":%d,\"mute\":%d,\"sec\":%lu,\"reach\":%lu,\"zc\":%lu,\"half\":%d,\"hours\":%lu,"
-    "\"aoff\":%d,\"brake\":%d,\"fmin\":%d,\"ofs\":%d,\"maxp\":%d,\"kp\":%.2f,\"ki\":%.2f,\"kd\":%.2f}",
+    "\"aoff\":%d,\"brake\":%d,\"fmin\":%d,\"ofs\":%d,\"maxp\":%d,\"kp\":%.2f,\"ki\":%.2f,\"kd\":%.2f,\"fanout\":%d}",
     s.valid ? (int)lroundf(s.real) : -1, s.valid ? (int)s.raw : -1, setpointC, curCh, chSet[0], chSet[1], chSet[2], chSet[3],
     fanCmdPct, (int)g_outHeater, mn[mode], faultName(g_fault), mode == M_HEAT, (int)ov, quickHeat, buzzMute,
     (unsigned long)(mode == M_HEAT ? (millis() - heatStartMs) / 1000 : 0), (unsigned long)lastReachS,
     (unsigned long)zcRate, (int)phHalfWave, (unsigned long)(runMin / 60),
-    autoOffMin, brakeSec, (int)g_fanMinPct, (int)g_offset, (int)PEAK_MAX_DUTY, Kp, Ki, Kd);
+    autoOffMin, brakeSec, (int)g_fanMinPct, (int)g_offset, (int)PEAK_MAX_DUTY, Kp, Ki, Kd, (int)g_outFan);
   web.send(200, "application/json", j);
 }
 
+static void webCfg() {
+  char j[640];
+  snprintf(j, sizeof j, "{\"ofs\":%d,\"fmin\":%d,\"cal\":%d,\"kp\":%.2f,\"ki\":%.2f,\"kd\":%.2f,\"brake\":%d,\"maxn\":%d,\"maxp\":%d,"
+    "\"hmode\":%d,\"zc\":%d,\"soft\":%d,\"coolt\":%d,\"post\":%d,\"aoff\":%d,\"lock\":%d,\"reed\":%d,\"invt\":%d,\"invf\":%d,"
+    "\"mute\":%d,\"quick\":%d,\"eye\":%d,\"fx\":%d,\"dinv\":%d,\"dbgr\":%d,\"flip\":%d",
+    (int)g_offset, (int)g_fanMinPct, (int)g_calOn, Kp, Ki, Kd, brakeSec, (int)NORMAL_MAX_DUTY, (int)PEAK_MAX_DUTY,
+    heatMode, zcOffsetUs, softStep, (int)COOL_DONE_C, postSec, autoOffMin, (int)chLock, (int)reedAuto, (int)encInvT, (int)encInvF,
+    (int)buzzMute, (int)quickHeat, eyeColIdx, fxColIdx, dispInv, dispBgr, dispFlip);
+  String o = j;
+  for (int i = 0; i < NUM_CH; i++) o += ",\"c" + String(i) + "t\":" + chSet[i] + ",\"c" + String(i) + "f\":" + chFan[i];
+  for (int r = 0; r < 3; r++) for (int c = 0; c < 9; c++) o += ",\"t" + String(r) + String(c) + "\":" + calRealTbl[r][c];
+  web.send(200, "application/json", o + "}");
+}
+
 static void webCmd() {
-  uint8_t next = (cmdHead + 1) % 8;
+  uint8_t next = (cmdHead + 1) % 32;
   if (next != cmdTail && web.hasArg("a")) {
     snprintf(cmdQ[cmdHead].a, sizeof cmdQ[cmdHead].a, "%s", web.arg("a").c_str());
     cmdQ[cmdHead].v = web.arg("v").toFloat();
     cmdHead = next;
   }
+  else { web.send(503, "text/plain", "busy"); return; }
   web.send(200, "text/plain", "ok");
 }
 
@@ -2445,8 +2705,12 @@ static void webTask(void *) {
 static void webBegin() {
   WiFi.mode(WIFI_AP);
   WiFi.softAP(WIFI_NAME, WIFI_PASS);
-  web.on("/", []() { web.send_P(200, "text/html", PAGE); });
+  web.on("/", []() {
+    web.sendHeader("Content-Encoding", "gzip");
+    web.send_P(200, "text/html; charset=utf-8", (const char *)SMD_BLOWER_HTML_GZ, SMD_BLOWER_HTML_GZ_LEN);
+  });
   web.on("/data", webData);
+  web.on("/cfg", webCfg);
   web.on("/cmd", HTTP_POST, webCmd);
   web.begin();
   xTaskCreatePinnedToCore(webTask, "web", 8192, NULL, 1, NULL, 0);
@@ -2507,7 +2771,7 @@ void setup() {
   randomSeed(esp_random());
   activity(millis());
   webBegin();
-  Serial.println(F("SMD Blower ESP32 v9.0 ready. type 'help'"));
+  Serial.println(F("SMD Blower ESP32 v10.0 ready. type 'help'"));
 }
 
 void loop() {
