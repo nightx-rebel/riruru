@@ -82,7 +82,6 @@
 #define DISPLAY_FLIP     1      // 0..3 mirror / rotate
 #define USE_DMA          1
 
-#define EYES_DURING_COOL 0
 
 #define HEATER_WINDOW_MS 500
 #define FAN_PWM_HZ       25000
@@ -159,6 +158,9 @@ int  softStep = 2;          // soft start: max % rise per 10 ms
 int  brakeSec = 4;          // predictive braking time
 bool quickHeat = true;      // less air while far below the target
 static uint32_t lastReachS = 0, zcRate = 0;
+static bool armed = false;          // main switch: only touch (or web) turns it on; boots OFF
+static uint32_t askOnUntil = 0;     // gun lifted while OFF: ask to be switched on
+static bool srcStand = false;   // last ON/OFF request: true = stand (reed), false = touch
 bool reedAuto = REED_AUTO, encInvT = ENC_TEMP_INVERT, encInvF = ENC_FAN_INVERT;
 
 enum Fault : uint8_t { F_NONE = 0, F_SENSOR, F_OVER_SENSOR, F_OVER_REAL, F_OVERSHOOT, F_NO_RISE, F_NO_ZC, F_STUCK };
@@ -665,6 +667,8 @@ static bool touchFired = true;          // true at boot: a finger/object already
 static uint32_t touchChg = 0, touchDownMs = 0, reedChg = 0, lastToggleMs = 0, petUntil = 0;
 static bool toggleReq = false;
 static uint8_t petCount = 0;
+static uint8_t petStrokes = 0;                       // quick taps in one burst
+static uint32_t petLastMs = 0, petBurstMs = 0, angryUntil = 0;
 static int8_t reedReq = 0;
 
 static void pollOnOff(uint32_t now) {
@@ -673,18 +677,23 @@ static void pollOnOff(uint32_t now) {
   if (now - touchChg > 40 && t != touchStable) {
     touchStable = t;
     if (t) { touchDownMs = now; touchFired = false; }
-    else if (!touchFired && now - touchDownMs <= TAP_MAX_MS) { petUntil = now + 3000; petCount++; }   // short tap
+    else if (!touchFired && now - touchDownMs <= TAP_MAX_MS) {   // short tap
+      if (now - petLastMs > 1500) { petStrokes = 0; petBurstMs = now; }
+      petLastMs = now; petUntil = now + 3000; petCount++;
+      if (petStrokes < 250) petStrokes++;
+      if (petStrokes >= 12 || (petStrokes >= 6 && now - petBurstMs > 4000)) angryUntil = now + 5000;
+    }
   }
   if (touchStable && !touchFired && now - touchDownMs >= HOLD_MS) {
     touchFired = true;                  // only once per touch
-    toggleReq = true;
+    toggleReq = true; srcStand = false;
   }
   bool r = digitalRead(PIN_REED) == LOW;
   if (r != reedLast) { reedLast = r; reedChg = now; }
   if (now - reedChg > 60 && r != reedStable) {
     reedStable = r;
-    if (reedAuto) reedReq = r ? -1 : 1;
-    else if (now - lastToggleMs > 600) { toggleReq = true; lastToggleMs = now; }
+    if (reedAuto) { reedReq = r ? -1 : 1; srcStand = true; }
+    else if (now - lastToggleMs > 600) { toggleReq = true; srcStand = true; lastToggleMs = now; }
   }
 }
 
@@ -757,6 +766,9 @@ struct Pid {
 static void setCpu(uint32_t) { if (getCpuFrequencyMhz() != 240) setCpuFrequencyMhz(240); }
 
 static uint32_t lastActivityMs = 0;
+// stand-e rekhe OFF hole main screen thakbe, eto somoy por robot eyes
+#define STAND_EYES_MS  (2UL * 60UL * 1000UL)
+static bool offByStand = false;  // heater was switched off by the stand
 static uint8_t blLevel = 255;
 static void setBacklight(uint8_t v) {
   blLevel = v;
@@ -789,6 +801,7 @@ static void startCooling(uint32_t now) {
   endOverride();
   SensorSnap st = getSensor(); coolFrom = st.valid ? st.raw : 300;
   mode = M_COOL; coolOkSince = 0; lastDuty = 0; peakActive = false;
+  offByStand = false;
   fast = false;
   activity(now);
   prefs.putUInt("runm", runMin);
@@ -862,9 +875,9 @@ static void overrideTick(uint32_t now, const SensorSnap &s) {
   if (ov != OV_PROF || !s.valid) return;
   if (!holdStart) {
     if (s.real >= setpointC - 8) holdStart = now;
-    else if (now - stageStart > STAGE_LIMIT_MS) startCooling(now);     // cannot reach: stop
+    else if (now - stageStart > STAGE_LIMIT_MS) { armed = false; startCooling(now); }   // cannot reach: stop
   } else if (now - holdStart >= PROF_HOLD_MS[profStage]) {
-    if (profStage < 2) setStage(profStage + 1, now); else startCooling(now);
+    if (profStage < 2) setStage(profStage + 1, now); else { armed = false; startCooling(now); }
   }
 }
 
@@ -882,12 +895,12 @@ static void webProcess(uint32_t now) {
     Cmd c = cmdQ[cmdTail]; cmdTail = (cmdTail + 1) % 32;
     auto is = [&](const char *n) { return !strcmp(c.a, n); };
     int i = (int)c.v;
-    if (is("off")) { if (mode == M_HEAT) startCooling(now); continue; }
+    if (is("off")) { armed = false; offByStand = false; if (mode == M_HEAT) startCooling(now); continue; }
     if (calUi) continue;                      // service menu owns the settings
     activity(now);
     if (is("on")) {
       if (mode != M_HEAT && mode != M_FAULT && bootDecided && !(reedAuto && reedStable)) {
-        webRun = true; webPollMs = now; startHeating(now);
+        armed = true; askOnUntil = 0; webRun = true; webPollMs = now; startHeating(now);
       } else BEEP(BP_DENIED);
     }
     else if (is("set"))   { endOverride(); setpointC = clampi(i, SET_MIN_C, SET_MAX_C); g_setpoint = setpointC; syncChannel(); adjustUntil = now + 1300; }
@@ -936,7 +949,7 @@ static void webProcess(uint32_t now) {
   }
   // dead-man switch: phone started the heat, phone must stay connected
   if (mode != M_HEAT) webRun = false;
-  else if (webRun && (int32_t)(now - webPollMs) > 6000) startCooling(now);
+  else if (webRun && (int32_t)(now - webPollMs) > 6000) { armed = false; startCooling(now); }
 }
 
 static void controlUpdate(uint32_t now) {
@@ -950,7 +963,7 @@ static void controlUpdate(uint32_t now) {
   }
 
   if (fault && mode != M_FAULT) {
-    mode = M_FAULT; faultAck = false; peakActive = false; lastDuty = 0;
+    mode = M_FAULT; armed = false; faultAck = false; peakActive = false; lastDuty = 0;
     fast = false;
     setCpu(240); activity(now); BEEP(BP_FAULT);
   }
@@ -961,11 +974,26 @@ static void controlUpdate(uint32_t now) {
     activity(now);
     if (mode == M_FAULT) { faultAck = true; BEEP(BP_DENIED); }
     else if (bootDecided) {
-      const bool wantOn = tq ? (mode != M_HEAT) : (rq > 0);
-      // no heating from the service menu, or while the gun is in the holder
-      if (wantOn && (calUi || (reedAuto && reedStable))) BEEP(BP_DENIED);
-      else if (wantOn && mode != M_HEAT) startHeating(now);
-      else if (!wantOn && mode == M_HEAT) startCooling(now);
+      if (tq && !srcStand) {                       // touch hold = main switch
+        if (armed || mode == M_HEAT) {
+          armed = false; offByStand = false;
+          if (mode == M_HEAT) startCooling(now); else BEEP(BP_TICK);
+        }
+        else if (calUi) BEEP(BP_DENIED);
+        else {
+          armed = true; askOnUntil = 0;
+          if (reedAuto && reedStable) { offByStand = true; activity(now); BEEP(BP_ON); }   // heat on lift
+          else startHeating(now);
+        }
+      } else {                                     // stand (reed)
+        const bool lifted = reedAuto ? (rq > 0) : !reedStable;
+        if (!lifted) {
+          askOnUntil = 0;
+          if (mode == M_HEAT) { startCooling(now); offByStand = true; }
+        }
+        else if (!armed) { askOnUntil = now + 5000; activity(now); BEEP(BP_DENIED); }
+        else if (!calUi && mode != M_HEAT) startHeating(now);
+      }
     }
   }
 
@@ -976,7 +1004,7 @@ static void controlUpdate(uint32_t now) {
   autoWarnSec = 0;
   if (mode == M_HEAT && autoOffMin > 0) {
     uint32_t lim = (uint32_t)autoOffMin * 60000UL, idle = (int32_t)(now - lastActivityMs) > 0 ? now - lastActivityMs : 0;
-    if (idle >= lim) startCooling(now);
+    if (idle >= lim) { armed = false; startCooling(now); }
     else if (lim - idle <= AUTO_OFF_WARN_MS) {
       autoWarnSec = (uint8_t)((lim - idle) / 1000 + 1);
       if (now - lastWarnBeepMs >= 5000) { lastWarnBeepMs = now; BEEP(BP_DENIED); }
@@ -1648,7 +1676,7 @@ static void renderMain(const SensorSnap &s, uint32_t now) {
       snprintf(stBuf, sizeof stBuf, "After-run %ds", max(left, 0)); txt = stBuf; prog = 1;
     }
   }
-  else if (mode == M_SLEEP) { txt = "Standby"; col = rgb565(170, 150, 255); }
+  else if (mode == M_SLEEP) { txt = armed ? "ON - lift to heat" : "OFF - hold touch"; col = rgb565(170, 150, 255); }
   else if (!s.valid) { txt = "Sensor Error"; col = rgb565(255, 70, 70); }
   else if (now < wakeUntil) { txt = "Starting..."; col = WHITE; anim = true; }
   else if (g_airLimit) { txt = "Air limit reached"; col = rgb565(255, 200, 60); anim = true; }
@@ -1858,7 +1886,8 @@ enum Mood : uint8_t {
   MOOD_SLEEP, MOOD_SLEEPY, MOOD_DEEP, MOOD_DREAM, MOOD_YAWN,
   MOOD_OPEN, MOOD_CURIOUS, MOOD_SURPRISE, MOOD_HAPPY, MOOD_CUTE,
   MOOD_LOOK, MOOD_THINK, MOOD_RELAX, MOOD_SNIFF,
-  MOOD_WINK, MOOD_LOVE, MOOD_STAR, MOOD_DIZZY, MOOD_SHADES, MOOD_MUSIC, MOOD_ANGRY, MOOD_SAD, MOOD_LAUGH,
+  MOOD_WINK, MOOD_SHY, MOOD_FOLLOW, MOOD_DIZZY, MOOD_HMPH, MOOD_MUSIC, MOOD_ANGRY, MOOD_SAD, MOOD_LAUGH,
+  MOOD_BUBBLE, MOOD_METEOR,
   MOOD_COUNT };
 
 struct EyeP { float w, h, r, lidFlat, lidSlope, lidBot, happy, asym; };
@@ -1881,14 +1910,16 @@ static const EyeP MD[MOOD_COUNT] = {
   /* RELAX    */ {40, 30, 14,   0.10f,0,     0, 0.55f,0},
   /* SNIFF    */ {40, 44, 14,   0,    0,     0, 0,    0},
   /* WINK     */ {40, 42, 15,   0,    0,     0, 0,    0},
-  /* LOVE     */ {40, 46, 14,   0,    0,     0, 0,    0},
-  /* STAR     */ {40, 46, 14,   0,    0,     0, 0,    0},
+  /* SHY      */ {36, 32, 14,   0,    0,     0, 0.55f,0},
+  /* FOLLOW   */ {40, 48, 15,   0,    0,     0, 0,    0},
   /* DIZZY    */ {40, 46, 20,   0,    0,     0, 0,    0},
-  /* SHADES   */ {40, 30, 10,   0,    0,     0, 0,    0},
+  /* HMPH     */ {40, 26, 9,    0.35f,0.10f, 0, 0,    0},
   /* MUSIC    */ {40, 40, 15,   0,    0,     0, 0.80f,0},
   /* ANGRY    */ {42, 40, 12,   0.25f,0.25f, 0, 0,    0},
   /* SAD      */ {38, 40, 14,   0.25f,-0.24f,0, 0,    0},
-  /* LAUGH    */ {44, 30, 14,   0,    0,     0, 0.95f,0}
+  /* LAUGH    */ {44, 30, 14,   0,    0,     0, 0.95f,0},
+  /* BUBBLE   */ {40, 48, 16,   0,    0,     0, 0,    0},
+  /* METEOR   */ {40, 52, 17,   0,    0,     0, 0,    0}
 };
 
 struct Eyes {
@@ -1940,7 +1971,7 @@ static void eyesUpdate(float dt, uint32_t now, Mood m) {
   }
 
   bool still = (m == MOOD_SLEEP || m == MOOD_DEEP || m == MOOD_YAWN);
-  float klTau = 0.07f;
+  float klTau = 0.14f;
   if (still) { eyes.tLookX = 0; eyes.tLookY = 0; }
   else if (m == MOOD_DREAM) {
     klTau = 0.06f;
@@ -1950,16 +1981,22 @@ static void eyesUpdate(float dt, uint32_t now, Mood m) {
     }
   }
   else if (m == MOOD_SLEEPY) { klTau = 0.2f; eyes.tLookX = 0; eyes.tLookY = 0.6f; }
-  else if (m == MOOD_LOOK)   { eyes.tLookX = ((now / 1100) & 1) ? 1.0f : -1.0f; eyes.tLookY = 0; }
-  else if (m == MOOD_THINK)  { eyes.tLookX = ((now / 2400) & 1) ? -0.8f : 0.8f; eyes.tLookY = -0.8f; }
-  else if (m == MOOD_SHADES || m == MOOD_LOVE || m == MOOD_STAR || m == MOOD_DIZZY) { eyes.tLookX = 0.3f * sinf(now * 0.002f); eyes.tLookY = 0; }
+  else if (m == MOOD_LOOK)   { eyes.tLookX = ((now / 2600) & 1) ? 1.0f : -1.0f; eyes.tLookY = 0; }
+  else if (m == MOOD_THINK)  { eyes.tLookX = ((now / 4200) & 1) ? -0.8f : 0.8f; eyes.tLookY = -0.8f; }
+  else if (m == MOOD_SHY)    { eyes.tLookX = ((now / 2200) & 1) ? 0.7f : 0.45f; eyes.tLookY = 0.8f; }
+  else if (m == MOOD_HMPH)   { eyes.tLookX = -1.0f; eyes.tLookY = -0.3f; }
+  else if (m == MOOD_BUBBLE) { float bt = (float)(now - eyes.moodMs); eyes.tLookX = 0.9f; eyes.tLookY = clampf(1.0f - bt / 2500.0f, -1.0f, 1.0f); }
+  else if (m == MOOD_METEOR) { float k = clampf(((float)(now - eyes.moodMs) - 900.0f) / 1600.0f, 0, 1); eyes.tLookX = k * 2.0f - 1.0f; eyes.tLookY = -0.8f; }
+  else if (m == MOOD_FOLLOW) { eyes.tLookX = sinf(now * 0.0007f); eyes.tLookY = 0.5f * sinf(now * 0.0017f) - 0.4f; }
+  else if (m == MOOD_DIZZY) { eyes.tLookX = 0.3f * sinf(now * 0.002f); eyes.tLookY = 0; }
   else if (m == MOOD_MUSIC)  { eyes.tLookX = 0.7f * sinf(now * 0.006f); eyes.tLookY = 0; }
   else if (m == MOOD_SAD)    { eyes.tLookX = 0; eyes.tLookY = 0.7f; }
   else if (m == MOOD_ANGRY)  { eyes.tLookX = 0.08f * sinf(now * 0.05f); eyes.tLookY = 0; }
   else if (m == MOOD_SNIFF)  { eyes.tLookX = 0.25f * sinf(now * 0.012f); eyes.tLookY = 0.3f; }
   else if (now >= eyes.nextLook) {
     eyes.tLookX = random(-100, 101) / 100.0f; eyes.tLookY = random(-70, 71) / 100.0f;
-    eyes.nextLook = now + 1700 + random(0, 1700);
+    if (random(0, 4) == 0) { eyes.tLookX = 0; eyes.tLookY = 0; }   // rest in the middle
+    eyes.nextLook = now + 2800 + random(0, 3000);
   }
   eyes.lookX = smoothDamp(eyes.lookX, eyes.tLookX, eyes.vLX, klTau, dt);
   eyes.lookY = smoothDamp(eyes.lookY, eyes.tLookY, eyes.vLY, klTau, dt);
@@ -2016,24 +2053,6 @@ static void drawEyeP(float cx, float cy, float u, float hm) {
   else if (eyes.shown == MOOD_SAD)  curEyeC = mix565(eyeC, rgb565(90, 185, 255), 140);
   else if (eyes.shown == MOOD_CUTE) curEyeC = mix565(eyeC, rgb565(255, 160, 210), 100);
 
-  if (eyes.shown == MOOD_LOVE) {
-    float beat = 1.0f + 0.12f * fabsf(sinf(t * 0.007f));
-    fillCircleAA(cx, cy, 42.0f * beat * open, rgb565(255, 60, 120), 26);
-    heartAA(cx, cy, 30.0f * beat * open, rgb565(255, 70, 130));
-    return;
-  }
-  if (eyes.shown == MOOD_STAR) {
-    float a = (42.0f + 5.0f * sinf(t * 0.008f + u)) * open;
-    fillCircleAA(cx, cy, a * 0.9f, rgb565(255, 220, 70), 22);
-    int ys = max((int)(cy - a), oy), ye = min((int)(cy + a) + 1, oy + STRIP_H);
-    for (int y = ys; y < ye; y++) {
-      float q = 1.0f - sqrtf(min(1.0f, fabsf(y + 0.5f - cy) / max(a, 1.0f)));
-      float hw = a * q * q + 1.0f;
-      spanAA(cx - hw, cx + hw, y, rgb565(255, 225, 80));
-    }
-    fillCircleAA(cx, cy, a * 0.22f, WHITE);
-    return;
-  }
   if (eyes.shown == MOOD_DIZZY) {
     float px = cx, py = cy, spin = t * 0.009f * u;
     for (int i = 1; i <= 40; i++) {
@@ -2044,17 +2063,6 @@ static void drawEyeP(float cx, float cy, float u, float hm) {
     }
     return;
   }
-  if (eyes.shown == MOOD_SHADES) {
-    float k = min(1.0f, t / 450.0f), drop = (1.0f - k) * (1.0f - k) * 90.0f;
-    float y = cy - 26 - drop;
-    fillRRect(cx - 46, y, 92, 54, 20, rgb565(120, 190, 255));
-    fillRRect(cx - 42, y + 4, 84, 46, 17, rgb565(12, 20, 45));
-    lineAA(cx + u * 44, y + 14, cx + u * 62, y + 12, 5.0f, rgb565(120, 190, 255));
-    float g = fmodf(t / 9.0f, 130.0f) - 65.0f;
-    if (g > -28 && g < 18) lineAA(cx + g + 10, y + 9, cx + g - 6, y + 43, 6.0f, WHITE, 110);
-    return;
-  }
-
   float winkK = 1.0f;
   if (eyes.shown == MOOD_WINK && u < 0 && t > 250 && t < 900) winkK = 0.08f;
   float w = p.w * LS * (1.0f + eyes.blink * 0.08f);
@@ -2062,15 +2070,6 @@ static void drawEyeP(float cx, float cy, float u, float hm) {
   float r = min(p.r * LS, min(effH * 0.5f, w * 0.5f));
   float top = cy - effH * 0.5f, bottom = top + effH, left = cx - w * 0.5f;
   if (!rowVis((int)top - 22, (int)bottom + 22)) return;
-
-  // Soft ambient light aura behind ALL eye moods
-  fillCircleAA(cx, cy, max(w, effH) * 0.68f, curEyeC, 16);
-  float gk = clampf(1.0f - p.happy * 2 - p.lidFlat * 3 - fabsf(p.lidSlope) * 3, 0, 1);
-  if (gk > 0.01f)
-    for (int i = 3; i >= 1; i--) {
-      float g = i * 3.8f;
-      fillRRect(left - g, top - g, w + 2 * g, effH + 2 * g, r + g, curEyeC, (uint8_t)(18 * gk));
-    }
 
   float B = effH * p.lidSlope * u / (w * 0.5f);
   float A = top + effH * p.lidFlat - B * cx;
@@ -2109,13 +2108,6 @@ static void drawEyeP(float cx, float cy, float u, float hm) {
     }
     spanAA(x0, x1, y, rc, a);
   }
-  if (p.lidFlat < 0.05f && p.happy < 0.2f && effH > 44 && eyes.blink < 0.3f) {
-    float gr = effH > 80 ? 6.2f : 4.2f;
-    uint16_t gc = (curEyeC == WHITE) ? rgb565(175, 210, 255) : WHITE;
-    float gx = eyes.lookX * 6.0f, gy = eyes.lookY * 4.0f;
-    fillCircleAA(cx + w * 0.16f + gx, top + effH * 0.30f + gy, gr, gc);
-    fillCircleAA(cx - w * 0.14f, bottom - effH * 0.22f, gr * 0.45f, gc, 180);
-  }
 }
 
 // ---- mouths / decorations ----
@@ -2123,8 +2115,11 @@ static void drawMouth(Mood m, uint32_t now) {
   const float cx = 80 * LS, my = 96 * LS;
   switch (m) {
     case MOOD_HAPPY:    smileAA(cx, my - 4, 18, 10, 3.2f, fxC); break;
-    case MOOD_WINK: case MOOD_LOVE: case MOOD_STAR: smileAA(cx, my - 4, 17, 9, 3.2f, fxC); break;
-    case MOOD_SHADES:   smileAA(cx + 8, my - 2, 14, 6, 3.2f, fxC); break;
+    case MOOD_WINK: case MOOD_FOLLOW: smileAA(cx, my - 4, 17, 9, 3.2f, fxC); break;
+    case MOOD_SHY:      for (int i = -12; i < 12; i += 4)
+        lineAA(cx + i, my + 2.0f * sinf(i * 0.55f), cx + i + 4, my + 2.0f * sinf((i + 4) * 0.55f), 2.6f, fxC);
+      break;
+    case MOOD_HMPH:     lineAA(cx + 2, my + 3, cx + 18, my - 1, 3.0f, fxC); break;
     case MOOD_SAD:      smileAA(cx, my + 6, 14, -8, 3.0f, fxC); break;
     case MOOD_ANGRY:    lineAA(cx - 13, my + 2, cx + 13, my + 2, 3.2f, fxC); break;
     case MOOD_MUSIC:    ringAA(cx, my + 2, 5.0f + 2.0f * fabsf(sinf(now * 0.008f)), 3.0f, fxC); break;
@@ -2139,7 +2134,6 @@ static void drawMouth(Mood m, uint32_t now) {
       break;
     }
     case MOOD_RELAX:    smileAA(cx, my - 4, 16, 5, 3.0f, fxC); break;
-    case MOOD_SURPRISE: ringAA(cx, my + 2, 6.5f, 3.0f, fxC); break;
     case MOOD_CUTE: {
       lineAA(cx - 13, my - 2, cx - 6.5f, my + 4, 2.8f, fxC); lineAA(cx - 6.5f, my + 4, cx, my - 2, 2.8f, fxC);
       lineAA(cx, my - 2, cx + 6.5f, my + 4, 2.8f, fxC);     lineAA(cx + 6.5f, my + 4, cx + 13, my - 2, 2.8f, fxC);
@@ -2187,18 +2181,6 @@ static void drawDecor(Mood m, uint32_t now) {
         noteFx((i & 1 ? 280 : 30) + 9.0f * sinf(ph * 8), 200 - ph * 160, i & 2 ? rgb565(120, 220, 255) : rgb565(255, 160, 210), (uint8_t)(255 * fade));
       }
       break;
-    case MOOD_LOVE:
-      for (int i = 0; i < 4; i++) {
-        float ph = fmodf(now / 2200.0f + i * 0.25f, 1.0f);
-        heartAA((i & 1 ? 290 : 30) + 8.0f * sinf(ph * 7 + i), 215 - ph * 175, 7, rgb565(255, 110, 160), (uint8_t)(255 * (1.0f - ph)));
-      }
-      break;
-    case MOOD_STAR:
-      for (int i = 0; i < 6; i++) {
-        float tw = fabsf(sinf(now * 0.005f + i * 1.3f));
-        sparkleAA(25 + i * 54, (i & 1) ? 30 : 205, 2 + 8 * tw, rgb565(255, 240, 150), (uint8_t)(80 + 175 * tw));
-      }
-      break;
     case MOOD_DIZZY:
       for (int i = 0; i < 3; i++) {
         float a = now * 0.006f + i * 2.0944f;
@@ -2232,7 +2214,7 @@ static void drawDecor(Mood m, uint32_t now) {
       int kind = (now / 1600) % 3;
       float ph = (now % 1600) / 1600.0f;
       float fade = clampf(min(ph * 6.0f, (1.0f - ph) * 6.0f), 0, 1);
-      if (kind == 0) heartAA(272, 70, 10, rgb565(255, 120, 160), (uint8_t)(255 * fade));
+      if (kind == 0) noteFx(272, 70, rgb565(255, 160, 210), (uint8_t)(255 * fade));
       else if (kind == 1) sparkleAA(272, 72, 12, rgb565(255, 230, 90), (uint8_t)(255 * fade));
       else if (fade > 0.5f) drawFanLogo(272, 72, 15, now * 0.012f, rgb565(120, 200, 255), 0x0000);
       break;
@@ -2260,6 +2242,45 @@ static void drawDecor(Mood m, uint32_t now) {
     case MOOD_RELAX:
       if ((now / 700) & 1) sparkleAA(268, 28, 7, fxC);
       break;
+    case MOOD_SHY:
+      for (int side = 0; side < 2; side++) {
+        float x = side ? 246 : 44;
+        fillRRect(x, 164, 30, 14, 7, rgb565(255, 90, 140), 210);
+        for (int i = 0; i < 3; i++) lineAA(x + 6 + i * 8, 175, x + 10 + i * 8, 167, 2.0f, WHITE, 150);
+      }
+      break;
+    case MOOD_BUBBLE: {
+      uint32_t t = now - eyes.moodMs;
+      uint16_t c = rgb565(150, 220, 255);
+      if (t < 4800) {
+        float x = 285 + 12 * sinf(t * 0.003f), y = 195 - t * 0.033f, r = 8 + t * 0.0016f;
+        ringAA(x, y, r, 2.0f, c);
+        fillCircleAA(x - r * 0.35f, y - r * 0.35f, 2.2f, WHITE);
+      } else if (t < 5400) {                                  // pop!
+        float d = (t - 4800) / 600.0f;
+        for (int i = 0; i < 6; i++) {
+          float a = i * 1.047f, r = 10 + 22 * d;
+          fillCircleAA(285 + r * cosf(a), 37 + r * sinf(a), 2.6f, c, (uint8_t)(255 * (1.0f - d)));
+        }
+      }
+      break;
+    }
+    case MOOD_METEOR: {
+      uint32_t t = now - eyes.moodMs;
+      if (t > 900 && t < 2500) {
+        float k = (t - 900) / 1600.0f, x = 20 + 280 * k, y = 14 + 40 * k;
+        lineAA(x - 34, y - 5, x, y, 2.0f, rgb565(180, 210, 255), 150);
+        sparkleAA(x, y, 7, rgb565(255, 245, 180));
+      }
+      break;
+    }
+    case MOOD_FOLLOW: {
+      float x = 160 + 115 * sinf(now * 0.0007f), y = 34 + 18 * sinf(now * 0.0017f);
+      float glow = 0.5f + 0.5f * sinf(now * 0.006f);
+      fillCircleAA(x, y, 8 + 4 * glow, rgb565(200, 255, 120), 50);
+      fillCircleAA(x, y, 3.2f, rgb565(235, 255, 170));
+      break;
+    }
     case MOOD_CUTE: {
       uint16_t pink = rgb565(255, 90, 140);
       fillRRect(44, 164, 30, 14, 7, pink, 220);
@@ -2268,7 +2289,7 @@ static void drawDecor(Mood m, uint32_t now) {
       for (int i = 0; i < 3; i++) {
         float ph = fmodf(now / 1000.0f + i * 0.6f, 1.8f) / 1.8f;
         float fade = clampf(min(ph * 6.0f, (1.0f - ph) * 3.0f), 0, 1);
-        heartAA(hx[i], 220 - ph * 160, 5.0f + (i == 0 ? 2.0f : 0.0f), rgb565(255, 235, 245), (uint8_t)(255 * fade));
+        sparkleAA(hx[i], 220 - ph * 160, 5.0f + (i == 0 ? 2.0f : 0.0f), rgb565(255, 235, 245), (uint8_t)(255 * fade));
       }
       break;
     }
@@ -2294,15 +2315,17 @@ static const Phase SL9[]  = {{MOOD_DEEP,2500},{MOOD_SURPRISE,700},{MOOD_SLEEPY,9
 static const Phase SL10[] = {{MOOD_SLEEP,1200},{MOOD_HAPPY,1500},{MOOD_RELAX,1000},{MOOD_SLEEPY,700},{MOOD_SLEEP,1500}};
 static const Phase SL11[] = {{MOOD_SLEEPY,600},{MOOD_THINK,2200},{MOOD_SLEEPY,800},{MOOD_SLEEP,1500}};
 static const Phase SL12[] = {{MOOD_OPEN,900},{MOOD_WINK,1600},{MOOD_HAPPY,900},{MOOD_SLEEPY,700}};
-static const Phase SL13[] = {{MOOD_OPEN,600},{MOOD_LOVE,3200},{MOOD_CUTE,1000},{MOOD_SLEEPY,700}};
-static const Phase SL14[] = {{MOOD_OPEN,600},{MOOD_STAR,3000},{MOOD_HAPPY,900},{MOOD_SLEEPY,700}};
+static const Phase SL13[] = {{MOOD_OPEN,900},{MOOD_FOLLOW,7000},{MOOD_HAPPY,1200},{MOOD_SLEEPY,900}};
+static const Phase SL14[] = {{MOOD_OPEN,4500},{MOOD_RELAX,1800},{MOOD_SLEEPY,900}};
 static const Phase SL15[] = {{MOOD_SURPRISE,600},{MOOD_DIZZY,3000},{MOOD_SLEEPY,900}};
-static const Phase SL16[] = {{MOOD_OPEN,700},{MOOD_SHADES,3500},{MOOD_SLEEPY,700}};
+static const Phase SL16[] = {{MOOD_CURIOUS,2000},{MOOD_FOLLOW,5000},{MOOD_CUTE,1400},{MOOD_SLEEPY,900}};
 static const Phase SL17[] = {{MOOD_RELAX,700},{MOOD_MUSIC,5000},{MOOD_SLEEPY,800}};
 static const Phase SL18[] = {{MOOD_SURPRISE,500},{MOOD_ANGRY,1800},{MOOD_OPEN,500},{MOOD_CUTE,1200},{MOOD_SLEEPY,700}};
 static const Phase SL19[] = {{MOOD_OPEN,600},{MOOD_SAD,2500},{MOOD_CURIOUS,800},{MOOD_HAPPY,1200},{MOOD_SLEEPY,700}};
 static const Phase SL20[] = {{MOOD_OPEN,500},{MOOD_LAUGH,2600},{MOOD_RELAX,900},{MOOD_SLEEPY,700}};
-static const Scene SLEEP_SC[] = {SCN(SL12),SCN(SL13),SCN(SL14),SCN(SL15),SCN(SL16),SCN(SL17),SCN(SL18),SCN(SL19),SCN(SL20),SCN(SL0),SCN(SL1),SCN(SL2),SCN(SL3),SCN(SL4),SCN(SL5),SCN(SL6),SCN(SL7),SCN(SL8),SCN(SL9),SCN(SL10),SCN(SL11)};
+static const Phase SL21[] = {{MOOD_OPEN,500},{MOOD_BUBBLE,3200},{MOOD_SURPRISE,500},{MOOD_HAPPY,900}};
+static const Phase SL22[] = {{MOOD_OPEN,500},{MOOD_METEOR,1700},{MOOD_HAPPY,900},{MOOD_SLEEPY,600}};
+static const Scene SLEEP_SC[] = {SCN(SL21),SCN(SL22),SCN(SL12),SCN(SL13),SCN(SL14),SCN(SL15),SCN(SL16),SCN(SL17),SCN(SL18),SCN(SL19),SCN(SL20),SCN(SL0),SCN(SL1),SCN(SL2),SCN(SL3),SCN(SL4),SCN(SL5),SCN(SL6),SCN(SL7),SCN(SL8),SCN(SL9),SCN(SL10),SCN(SL11)};
 static const uint8_t SLEEP_N = sizeof(SLEEP_SC) / sizeof(SLEEP_SC[0]);
 
 struct Director { int8_t scene, last, forced; uint8_t ph; uint32_t phEnd, gapEnd; bool active, inGap; };
@@ -2322,31 +2345,37 @@ static Mood runDirector(Director &d, const Scene *sc, uint8_t n, uint32_t now, M
       do { pick = (int8_t)random(0, n); } while ((used & (1UL << pick)) || (pick == d.last && n > 1 && used == 0));
       used |= 1UL << pick; }
     d.scene = pick; d.last = pick; d.ph = 0; d.active = true;
-    d.phEnd = now + (uint32_t)sc[pick].p[0].ms * random(80, 126) / 100;
+    d.phEnd = now + (uint32_t)sc[pick].p[0].ms * random(160, 231) / 100;
   }
   if (now >= d.phEnd) {
     d.ph++;
     if (d.ph >= sc[d.scene].n) { d.active = false; d.inGap = true; d.gapEnd = now + random(gMin, gMax); return rest; }
-    d.phEnd = now + (uint32_t)sc[d.scene].p[d.ph].ms * random(80, 126) / 100;
+    d.phEnd = now + (uint32_t)sc[d.scene].p[d.ph].ms * random(160, 231) / 100;
   }
   return (Mood)sc[d.scene].p[d.ph].m;
 }
 
-static void sleepPrepare(uint32_t now, float dt) {
-  uint32_t idle = now - lastActivityMs;
+static void sleepPrepare(uint32_t now, float dt, uint32_t shownMs) {
   static Mode prevMode = M_COOL;
   if (mode != prevMode) { prevMode = mode; dirReset(dirSleep, -1); }
 
   Mood mood;
-  if (idle < 2000)       mood = MOOD_HAPPY;
-  else if (idle < 3500)  mood = MOOD_WINK;
-  else if (idle < 6000)  mood = MOOD_SLEEPY;
-  else mood = runDirector(dirSleep, SLEEP_SC, SLEEP_N, now, MOOD_SLEEP, 600, 2000);
-  if (idle < 6000) dirReset(dirSleep, -1);
-  if ((int32_t)(petUntil - now) > 0) {                     // each tap: a new reaction
-    static const Mood PET[5] = {MOOD_LOVE, MOOD_STAR, MOOD_LAUGH, MOOD_CUTE, MOOD_SHADES};
-    mood = PET[petCount % 5];
+  if (shownMs < 1200)       mood = MOOD_SLEEPY;     // eyes open slowly
+  else if (shownMs < 2000)  mood = MOOD_SURPRISE;
+  else if (shownMs < 4000)  mood = MOOD_HAPPY;
+  else if (shownMs < 5500)  mood = MOOD_WINK;
+  else if (mode == M_COOL) {                        // awake while the gun is hot
+    static const Mood COOL[6] = {MOOD_RELAX, MOOD_LOOK, MOOD_OPEN, MOOD_THINK, MOOD_FOLLOW, MOOD_CURIOUS};
+    mood = COOL[(shownMs / 8000) % 6];
   }
+  else mood = runDirector(dirSleep, SLEEP_SC, SLEEP_N, now, MOOD_SLEEP, 1800, 4000);
+  if (shownMs < 5500) dirReset(dirSleep, -1);
+  const bool asking = (int32_t)(askOnUntil - now) > 0;
+  // touch: happy -> shy -> angry -> sulk
+  if (angryUntil && (int32_t)(angryUntil - now) > 0)        mood = MOOD_ANGRY;
+  else if (angryUntil && now - angryUntil < 3500)           mood = MOOD_HMPH;
+  else if ((int32_t)(petUntil - now) > 0)                   mood = petStrokes >= 3 ? MOOD_SHY : MOOD_HAPPY;
+  if (asking) mood = (askOnUntil - now) > 4300 ? MOOD_SURPRISE : (((now / 1500) & 1) ? MOOD_CUTE : MOOD_SAD);
 
   eyeC = PAL[eyeColIdx]; fxC = PAL[fxColIdx];
   eyesUpdate(dt, now, mood);
@@ -2355,12 +2384,6 @@ static void sleepPrepare(uint32_t now, float dt) {
 static void renderSleep(uint32_t now) {
   memset(fb, 0, SCR_W * STRIP_H * sizeof(uint16_t));
   float cy = eyes.gCy * LS, hm = eyes.gHm;
-  static const int16_t st[8][2] = {{14,18},{70,8},{128,22},{196,10},{306,14},{10,128},{308,132},{20,222}};
-  for (int i = 0; i < 8; i++)
-    fillCircleAA(st[i][0], st[i][1], 1.4f, WHITE, (uint8_t)(45 + 65 * (1.0f + sinf(now * 0.0021f + i * 2.3f))));
-  float sh = (now % 11000) / 700.0f;
-  if (sh < 1.0f) lineAA(40 + sh * 220, 4 + sh * 34, 62 + sh * 220, 7.4f + sh * 34, 2.0f, WHITE, (uint8_t)(200 * (1.0f - sh)));
-
   drawEyeP((80 - 30) * LS + eyes.gLook * LS, cy, +1.0f, hm);
   drawEyeP((80 + 30) * LS + eyes.gLook * LS, cy, -1.0f, 2.0f - hm);
   // Synced with eyes.shown so mouth & decor switch cleanly inside the blink!
@@ -2377,7 +2400,15 @@ static void renderSleep(uint32_t now) {
   strokeRRect(54, 216, 212, 22, 11, rgb565(34, 46, 78), 160);
   fillCircleAA(67, 227, 3.6f, dotCol);
   char b[40];
-  snprintf(b, sizeof b, "CH%d  %dC  |  now %dC", curCh + 1, setpointC, rawT);
+  if ((int32_t)(askOnUntil - now) > 0) {
+    float ph = (now % 1000) / 1000.0f;                     // ripple like a finger press
+    ringAA(46, 34, 8 + 16 * ph, 2.0f, rgb565(90, 200, 255), (uint8_t)(230 * (1.0f - ph)));
+    fillCircleAA(46, 34, 7, rgb565(90, 200, 255));
+    textC("Turn me ON!", 176, 42, WHITE, &FreeSans9pt7b);
+    snprintf(b, sizeof b, "Hold touch 1 sec");
+  }
+  else if (mode == M_COOL) snprintf(b, sizeof b, "Cooling...  %dC", rawT);
+  else snprintf(b, sizeof b, "CH%d  %dC  |  now %dC", curCh + 1, setpointC, rawT);
   textC(b, 166, 232, rgb565(130, 145, 185), &FreeSans9pt7b);
 }
 
@@ -2408,10 +2439,13 @@ static void uiFrame(uint32_t now) {
   int scn;
   if (calUi) scn = SC_SET;
   else {
-    bool eyesMode = (mode == M_SLEEP);
-#if EYES_DURING_COOL
-    eyesMode = eyesMode || (mode == M_COOL);
-#endif
+    bool eyesMode = false;
+    if (mode == M_SLEEP || mode == M_COOL) {
+      if (!offByStand) eyesMode = true;                       // touch OFF: eyes at once
+      else eyesMode = mode == M_SLEEP && (int32_t)(now - lastActivityMs) > (int32_t)STAND_EYES_MS;
+      if ((int32_t)(askOnUntil - now) > 0) eyesMode = true;
+      if ((int32_t)(petUntil - now) > 0 || (angryUntil && (int32_t)(angryUntil + 3500 - now) > 0)) eyesMode = true;   // petting
+    }
     if (now < adjustUntil || now < chToastUntil) eyesMode = false;
     scn = eyesMode ? SC_SLEEP : SC_MAIN;
   }
@@ -2424,9 +2458,7 @@ static void uiFrame(uint32_t now) {
   uint8_t fadeA = (uint8_t)(ease * 255.0f);
   uiSlideY = (1.0f - ease) * 14.0f;                              // subtle slide-in
 
-  if (scn == SC_SLEEP && now - lastActivityMs > 300000UL && (int32_t)(petUntil - now) <= 0 && fadeA > 90) fadeA = 90;
-
-  if (scn == SC_SLEEP) sleepPrepare(now, dt);
+  if (scn == SC_SLEEP) sleepPrepare(now, dt, el);
   fanAng += (g_outFan > 1 ? 3.0f + 0.15f * g_outFan : 0.0f) * dt;
   if (fanAng > 6.2832f) fanAng -= 6.2832f;
   fanBarV  = uiSmooth(fanBarV,  fanCmdPct / 100.0f, fanBarVel, 0.10f, dt);
@@ -2525,7 +2557,7 @@ static void handleEncoders(uint32_t now) {   // may clear webRun
   if (encT.swStable && encF.swStable) {
     comboSeen = true;
     if (!comboStartMs) comboStartMs = now;
-    if (!calUi && now - comboStartMs >= 2000) { if (mode == M_HEAT) startCooling(now); calUi = true; calSel = 0; resetArm = 0; BEEP(BP_ON); activity(now); }
+    if (!calUi && now - comboStartMs >= 2000) { armed = false; if (mode == M_HEAT) startCooling(now); calUi = true; calSel = 0; resetArm = 0; BEEP(BP_ON); activity(now); }
   } else comboStartMs = 0;
 
   bool tShort = encT.swShortEvent, fShort = encF.swShortEvent;
@@ -2622,8 +2654,8 @@ static void serialCmd(char *l) {
   else if (sscanf(l, "mute %d", &n) == 1)    { buzzMute = n != 0; markDirty(millis()); }
   else if (sscanf(l, "eyecol %d", &n) == 1)  { eyeColIdx = clampi(n, 0, PAL_N - 1); markDirty(millis()); }
   else if (sscanf(l, "fxcol %d", &n) == 1)   { fxColIdx = clampi(n, 0, PAL_N - 1); markDirty(millis()); }
-  else if (!strcmp(l, "on"))  { if (mode != M_HEAT) toggleReq = true; }
-  else if (!strcmp(l, "off")) { if (mode == M_HEAT) toggleReq = true; }
+  else if (!strcmp(l, "on"))  { if (mode != M_HEAT && !armed) { toggleReq = true; srcStand = false; } }
+  else if (!strcmp(l, "off")) { if (mode == M_HEAT || armed) { toggleReq = true; srcStand = false; } }
   else if (!strcmp(l, "save")) saveSettings();
   else Serial.println(F("? (type help)"));
 }
